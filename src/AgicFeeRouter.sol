@@ -34,11 +34,13 @@ contract AgicFeeRouter is Ownable, ReentrancyGuard {
     error ShareTooHigh();
     error VenueAlreadyAdded();
     error IndexOutOfRange();
+    error NotSelf();
 
     event VenueAdded(uint256 indexed index, address indexed vault, uint16 cardShareBps);
     event VenueShareSet(uint256 indexed index, uint16 cardShareBps);
     event VenueToggled(uint256 indexed index, bool enabled);
     event Distributed(uint256 indexed index, address indexed asset, uint256 total, uint256 toCards, uint256 toTreasury);
+    event VenueSkipped(uint256 indexed index);
     event TreasurySet(address indexed treasury);
 
     constructor(address cards_, address treasury_) Ownable(msg.sender) {
@@ -88,32 +90,48 @@ contract AgicFeeRouter is Ownable, ReentrancyGuard {
     function distribute() external nonReentrant returns (uint256 cardsTotal, uint256 treasuryTotal) {
         uint256 length = _venues.length;
         for (uint256 i = 0; i < length; ++i) {
-            Venue storage venue = _venues[i];
-            if (!venue.enabled) continue;
+            if (!_venues[i].enabled) continue;
+            if (_venues[i].vault.balanceOf(address(this)) == 0) continue;
 
-            IERC4626 vault = venue.vault;
-            uint256 shares = vault.balanceOf(address(this));
-            if (shares == 0) continue;
-
-            uint256 assets = vault.redeem(shares, address(this), address(this));
-            if (assets == 0) continue;
-
-            address asset = vault.asset();
-            uint256 toCards = (assets * venue.cardShareBps) / MAX_CARD_SHARE_BPS;
-            uint256 toTreasury = assets - toCards;
-
-            if (toCards > 0) {
-                IERC20(asset).forceApprove(address(cards), toCards);
-                cards.fundDividends(asset, toCards);
+            // 单个 venue 失败（上游暂停、卡片没注册该资产）不能拖垮其它 venue 的分账
+            try this.distributeVenue(i) returns (uint256 toCards, uint256 toTreasury) {
                 cardsTotal += toCards;
-            }
-            if (toTreasury > 0) {
-                IERC20(asset).safeTransfer(treasury, toTreasury);
                 treasuryTotal += toTreasury;
+            } catch {
+                emit VenueSkipped(i);
             }
-
-            emit Distributed(i, asset, assets, toCards, toTreasury);
         }
+    }
+
+    /// @notice 单独结算第 index 个 venue，仅供 distribute 通过自调用包裹 try/catch 使用
+    /// @dev 限制 `msg.sender == this`，外部无法直接调用；重入由 distribute 的锁保护
+    function distributeVenue(uint256 index) external returns (uint256 toCards, uint256 toTreasury) {
+        if (msg.sender != address(this)) revert NotSelf();
+        if (index >= _venues.length) revert IndexOutOfRange();
+
+        Venue storage venue = _venues[index];
+        IERC4626 vault = venue.vault;
+        uint256 shares = vault.balanceOf(address(this));
+        if (shares == 0) return (0, 0);
+
+        uint256 assets = vault.redeem(shares, address(this), address(this));
+        if (assets == 0) return (0, 0);
+
+        address asset = vault.asset();
+        // 卡片没登记这个资产时分给卡片的那部分直接跳过，不让整笔分账 revert
+        toCards = cards.isRewardToken(asset) ? (assets * venue.cardShareBps) / MAX_CARD_SHARE_BPS : 0;
+        toTreasury = assets - toCards;
+
+        if (toCards > 0) {
+            IERC20(asset).forceApprove(address(cards), toCards);
+            cards.fundDividends(asset, toCards);
+            IERC20(asset).forceApprove(address(cards), 0);
+        }
+        if (toTreasury > 0) {
+            IERC20(asset).safeTransfer(treasury, toTreasury);
+        }
+
+        emit Distributed(index, asset, assets, toCards, toTreasury);
     }
 
     /* ------------------------------- 视图 ------------------------------- */

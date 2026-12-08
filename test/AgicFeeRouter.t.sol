@@ -68,8 +68,34 @@ contract AgicFeeRouterTest is BaseTest {
         assertGt(again, 0);
     }
 
-    function test_pending_shares_view() public {
+    /// @notice 卡片没登记该资产时，分给卡片的那部分跳过、其余照常给 treasury，
+    ///         不能让一个未注册的 token 把整轮分账卡死
+    function test_distribute_does_not_revert_when_card_rejects_asset() public {
+        AgicDividendCard bare = new AgicDividendCard(address(usdc), treasury, "Bare Card", "BARE");
+        // 故意不 addRewardToken(address(usdc))
+        AgicFeeRouter bareRouter = new AgicFeeRouter(address(bare), treasury);
+        bareRouter.addVenue(address(vault), 6_000);
+
+        vm.prank(admin);
+        vault.setTreasury(address(bareRouter));
+
         _deposit(alice, 1_000e6);
+        _rebalance(address(srcA), 1_000e6);
+        srcA.simulateYield(100e6);
+
+        vm.prank(admin);
+        vault.harvest();
+        assertGt(vault.balanceOf(address(bareRouter)), 0);
+
+        (uint256 toCards, uint256 toTreasury) = bareRouter.distribute();
+
+        // 卡片收不了 → 卡片那份为 0，全部进 treasury，且整笔交易不 revert
+        assertEq(toCards, 0);
+        assertGt(toTreasury, 0);
+        assertEq(usdc.balanceOf(address(bareRouter)), 0);
+    }
+
+    function test_pending_shares_view() public {        _deposit(alice, 1_000e6);
         _rebalance(address(srcA), 1_000e6);
         srcA.simulateYield(100e6);
 

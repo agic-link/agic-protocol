@@ -15,8 +15,10 @@ import {WstEthAdapter} from "../src/adapters/WstEthAdapter.sol";
 contract AddWstEthSource is Script {
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant WSTETH = 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452;
-    /// Uniswap V3 WETH/wstETH 0.01%：Base 上深度最好的 wstETH 交易对
-    address internal constant POOL = 0x20E068D76f9E90b90604500B84c7e19dCB923e7e;
+    /// Uniswap V3 WETH/wstETH 0.01%：手续费最低，适合小额
+    address internal constant UNI_POOL = 0x20E068D76f9E90b90604500B84c7e19dCB923e7e;
+    /// Aerodrome volatile WETH/wstETH：深度约为 Uniswap 的 7 倍，适合大额
+    address internal constant AERO_POOL = 0xA6385c73961dd9C58db2EF0c4EB98cE4B60651e8;
     /// Uniswap SwapRouter02（Base）
     address internal constant ROUTER = 0x2626664c2603336E57B271c5C0b26F421741e481;
 
@@ -29,7 +31,7 @@ contract AddWstEthSource is Script {
 
         vm.startBroadcast(pk);
 
-        WstEthAdapter adapter = new WstEthAdapter(address(vault), WETH, WSTETH, POOL, ROUTER);
+        WstEthAdapter adapter = new WstEthAdapter(address(vault), WETH, WSTETH, UNI_POOL, AERO_POOL, ROUTER);
         registry.listPool(address(vault), address(adapter), cap);
         // 多一层 DEX 兑换与滑点风险，略作折价
         registry.setRiskBps(address(vault), address(adapter), 9_000);

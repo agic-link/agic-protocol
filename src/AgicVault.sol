@@ -23,7 +23,6 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
 
     bytes32 public constant OPERATOR_ROLE = keccak256("AGIC_OPERATOR_ROLE");
     bytes32 public constant GUARDIAN_ROLE = keccak256("AGIC_GUARDIAN_ROLE");
-    bytes32 public constant FEE_MANAGER_ROLE = keccak256("AGIC_FEE_MANAGER_ROLE");
 
     uint16 public constant MAX_PERFORMANCE_FEE_BPS = 2_000; // 20%
     uint16 public constant MAX_NAV_DROP_BPS = 500; // 5%
@@ -120,7 +119,6 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(OPERATOR_ROLE, admin);
         _grantRole(GUARDIAN_ROLE, admin);
-        _grantRole(FEE_MANAGER_ROLE, admin);
     }
 
     /* ------------------------------------------------------------------ */
@@ -214,6 +212,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
 
     /// @notice 按增量计划调仓（operator）。写入顺序无关：合约会先集中撤资，再集中存入。
     function rebalance(RebalanceCall[] calldata calls) external nonReentrant onlyRole(OPERATOR_ROLE) {
+        if (depositsPaused) revert PokeDisabled();
         uint256 len = calls.length;
         if (len == 0) return;
 
@@ -265,7 +264,6 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     function _apply(address[] memory sources, int256[] memory deltas) internal {
         uint256 len = sources.length;
         uint256 navBefore = totalAssets();
-
         bool hasDeposit;
         for (uint256 i; i < len; ++i) {
             if (deltas[i] > 0) {
@@ -311,6 +309,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
             uint256 amount = uint256(delta);
             IERC20(asset()).forceApprove(source, amount);
             IYieldSource(source).deposit(amount);
+            // 适配器若没把授权用完，残余额度留着等于长期无限授权，清零
+            IERC20(asset()).forceApprove(source, 0);
             emit Rebalanced(source, delta);
         }
 
@@ -346,8 +346,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
         uint256 bestRoom;
         bool unknownApy;
         (to, bestApy, bestRoom, unknownApy) = _bestTarget(shareCap);
-        // 有候选池报不出年化时保持不动，避免把资金投进「看起来最好」其实是未知的池子
-        if (to == address(0) || unknownApy) return (address(0), address(0), 0);
+        // 报不出年化的源在 _bestTarget 里已被跳过，不会因为「有未知源」就整个停摆
+        if (to == address(0)) return (address(0), address(0), 0);
 
         uint256 idleBefore = IERC20(asset()).balanceOf(address(this));
         amount = idleBefore < bestRoom ? idleBefore : bestRoom;
@@ -480,7 +480,6 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
 
         isSource[source] = true;
         _sources.push(source);
-        IERC20(asset()).forceApprove(source, type(uint256).max);
         emit SourceAdded(source);
     }
 
