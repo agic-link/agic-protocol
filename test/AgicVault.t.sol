@@ -62,8 +62,75 @@ contract AgicVaultTest is BaseTest {
         assertEq(srcB.totalAssets(), 0);
     }
 
-    function test_rebalance_cap_enforced() public {
+    /// @notice 拉总闸后：不能调仓、不能 harvest，但赎回必须照常
+    function test_trading_halt_blocks_trading_but_not_redeem() public {
+        uint256 shares = _deposit(alice, 1_000e6);
+        _rebalance(address(srcA), 1_000e6);
+        srcA.simulateYield(100e6);
+
+        vm.prank(guardian);
+        vault.setTradingHalted(true);
+        assertTrue(vault.tradingHalted());
+
+        AgicVault.RebalanceCall[] memory calls = _call(address(srcB), 100e6);
+        vm.prank(operator);
+        vm.expectRevert(AgicVault.TradingHalted.selector);
+        vault.rebalance(calls);
+
+        vm.expectRevert(AgicVault.TradingHalted.selector);
+        vault.harvest();
+
+        // 赎回不受影响
+        vm.prank(alice);
+        uint256 out = vault.redeem(shares, alice, alice);
+        assertGt(out, 1_000e6);
+    }
+
+    /// @notice guardian 能拉闸，但只有 admin 能合闸
+    function test_only_admin_can_lift_halt() public {
+        vm.prank(guardian);
+        vault.setTradingHalted(true);
+
+        vm.prank(guardian);
+        vm.expectRevert(AgicVault.NotAuthorized.selector);
+        vault.setTradingHalted(false);
+
+        vm.prank(admin);
+        vault.setTradingHalted(false);
+        assertFalse(vault.tradingHalted());
+    }
+
+    /// @notice 应急撤资：guardian 也能把一个池子的钱全部拉回 idle
+    function test_emergency_withdraw_source_pulls_funds_back() public {
         _deposit(alice, 1_000e6);
+        _rebalance(address(srcA), 1_000e6);
+        assertEq(srcA.totalAssets(), 1_000e6);
+
+        vm.prank(guardian);
+        uint256 received = vault.emergencyWithdrawSource(address(srcA));
+
+        assertEq(received, 1_000e6);
+        assertEq(srcA.totalAssets(), 0);
+        assertEq(usdc.balanceOf(address(vault)), 1_000e6);
+        assertEq(vault.totalAssets(), 1_000e6);
+    }
+
+    function test_emergency_withdraw_rejects_unknown_source() public {
+        vm.prank(guardian);
+        vm.expectRevert(abi.encodeWithSelector(AgicVault.UnknownSource.selector, address(0xdead)));
+        vault.emergencyWithdrawSource(address(0xdead));
+    }
+
+    /// @notice 救援函数只能救杂币，绝不能把用户的本金（asset）当杂币转走
+    function test_rescue_token_refuses_underlying_asset() public {
+        _deposit(alice, 1_000e6);
+
+        vm.prank(admin);
+        vm.expectRevert(AgicVault.NotAuthorized.selector);
+        vault.rescueToken(address(usdc), admin, 1_000e6);
+    }
+
+    function test_rebalance_cap_enforced() public {        _deposit(alice, 1_000e6);
         vm.prank(operator);
         registry.setCap(address(vault), address(srcA), 500e6);
 

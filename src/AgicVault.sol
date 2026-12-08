@@ -41,6 +41,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     uint16 public maxNavDropBps;
     uint96 public depositCap; // 0 = 不限
     bool public depositsPaused;
+    /// @notice 交易总闸：true 时只允许赎回与紧急撤资，停掉调仓 / 免许可 poke / harvest
+    bool public tradingHalted;
 
     /// @notice 上次记账的资产基数，用于计算已实现收益（不受存取款干扰）
     uint256 public accountedAssets;
@@ -78,6 +80,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     error PokeParamTooHigh();
     error LengthMismatch();
     error WeightsTooHigh();
+    error TradingHalted();
 
     event SourceAdded(address indexed source);
     event SourceRemoved(address indexed source);
@@ -91,6 +94,9 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     event DepositCapSet(uint256 cap);
     event MinRebalanceIntervalSet(uint64 seconds_);
     event DepositsPausedSet(bool paused);
+    event TradingHaltedSet(bool halted);
+    event EmergencyWithdrawn(address indexed source, uint256 received);
+    event TokenRescued(address indexed token, address indexed to, uint256 amount);
 
     constructor(
         IERC20 asset_,
@@ -212,6 +218,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
 
     /// @notice 按增量计划调仓（operator）。写入顺序无关：合约会先集中撤资，再集中存入。
     function rebalance(RebalanceCall[] calldata calls) external nonReentrant onlyRole(OPERATOR_ROLE) {
+        if (tradingHalted) revert TradingHalted();
         if (depositsPaused) revert PokeDisabled();
         uint256 len = calls.length;
         if (len == 0) return;
@@ -233,6 +240,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
         nonReentrant
         onlyRole(OPERATOR_ROLE)
     {
+        if (tradingHalted) revert TradingHalted();
+        if (depositsPaused) revert PokeDisabled();
         uint256 len = sources.length;
         if (len != targetBps.length) revert LengthMismatch();
         if (len == 0) return;
@@ -332,6 +341,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     /// @return to 被存入的目标
     /// @return amount 实际搬动的资产数量
     function poke() external nonReentrant returns (address from, address to, uint256 amount) {
+        if (tradingHalted) revert TradingHalted();
         if (depositsPaused) revert PokeDisabled();
         if (block.timestamp < uint256(lastPokeAt) + minPokeInterval) revert RebalanceCooldown();
         lastPokeAt = uint64(block.timestamp);
@@ -450,6 +460,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     /// @notice 结算自上次 harvest 以来的收益，并把绩效费铸成份额给 treasury
     /// @dev 任何人可调：结果只由链上状态决定，提前结算不会改变累计费用
     function harvest() external nonReentrant returns (uint256 feeShares) {
+        if (tradingHalted) revert TradingHalted();
         uint256 gross = totalAssets();
         uint256 accounted = accountedAssets;
         if (gross <= accounted) return 0;
@@ -560,5 +571,56 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
         }
         depositsPaused = paused;
         emit DepositsPausedSet(paused);
+    }
+
+    /// @notice 交易总闸：打开后停止调仓 / poke / harvest，赎回不受影响
+    /// @dev 与 setDepositsPaused 同权限模式：guardian 能拉闸，只有 admin 能合闸
+    function setTradingHalted(bool halted) external {
+        if (halted) {
+            if (!hasRole(GUARDIAN_ROLE, msg.sender) && !hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
+                revert NotAuthorized();
+            }
+        } else if (!hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
+            revert NotAuthorized();
+        }
+        tradingHalted = halted;
+        emit TradingHaltedSet(halted);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                              应急处置                                */
+    /* ------------------------------------------------------------------ */
+
+    /// @notice 紧急把某个收益源的资金全部抽回 idle，用于适配器故障 / 被攻破 / 报价异常
+    /// @dev 只撤不投，无视 cap 与风险权重；金额上限取 maxWithdraw，读不到就直接试全量
+    ///      guardian 也能调，因为这是纯粹的止血动作
+    function emergencyWithdrawSource(address source) external nonReentrant returns (uint256 received) {
+        if (!hasRole(GUARDIAN_ROLE, msg.sender) && !hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
+            revert NotAuthorized();
+        }
+        if (!isSource[source]) revert UnknownSource(source);
+
+        uint256 amount = IYieldSource(source).totalAssets();
+        if (amount == 0) return 0;
+
+        try IYieldSource(source).maxWithdraw() returns (uint256 available) {
+            if (available < amount) amount = available;
+        } catch {
+            // maxWithdraw 自己坏了就直接试全量，让 withdraw 去报真实错误
+        }
+        if (amount == 0) return 0;
+
+        uint256 before = IERC20(asset()).balanceOf(address(this));
+        IYieldSource(source).withdraw(amount, address(this));
+        received = IERC20(asset()).balanceOf(address(this)) - before;
+        emit EmergencyWithdrawn(source, received);
+    }
+
+    /// @notice 救出误转进来的其它代币；**底层资产永远不允许动**，那是用户的存款
+    function rescueToken(address token, address to, uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (token == address(0) || to == address(0)) revert ZeroAddress();
+        if (token == asset()) revert NotAuthorized();
+        IERC20(token).safeTransfer(to, amount);
+        emit TokenRescued(token, to, amount);
     }
 }

@@ -155,13 +155,15 @@ contract WstEthAdapter is IYieldSource, IApySource {
         }
     }
 
-    /// @notice 两家报价的平均；只有一个可用时就用那个
+    /// @notice 两家报价取**较低**的那个做记账价
+    /// @dev 会计上宁可低估也不高估：高估会让新存款人吃亏、让 harvest 多提费用。
+    ///      单池被砸盘最多把 NAV 压低，再由下面的 ±1% 钳制兜住。
     function rawRateE18() public view returns (uint256) {
         uint256 uni = uniswapRateE18();
         uint256 aero = aerodromeRateE18();
         if (uni == 0) return aero;
         if (aero == 0) return uni;
-        return (uni + aero) / 2;
+        return uni < aero ? uni : aero;
     }
 
     /// @notice 对外记账价：相对上次采样偏离超过 MAX_RATE_DRIFT_BPS 就钳到边界
@@ -247,35 +249,41 @@ contract WstEthAdapter is IYieldSource, IApySource {
 
     /// @notice 两条路径分别报价，返回更优那条能换到的数量
     function _quoteWethToWst(uint256 amountIn) internal view returns (uint256 best, bool viaUniswap) {
-        uint256 uniOut = _uniswapQuote(amountIn);
-        uint256 aeroOut = _aerodromeQuote(amountIn);
+        uint256 uniOut = _uniswapQuote(amountIn, true);
+        uint256 aeroOut = _aerodromeQuote(amountIn, true);
         if (aeroOut > uniOut) return (aeroOut, false);
         return (uniOut, true);
     }
 
     function _quoteWstToWeth(uint256 amountIn) internal view returns (uint256 best, bool viaUniswap) {
-        uint256 uniOut = _uniswapQuote(amountIn);
-        uint256 aeroOut = _aerodromeQuote(amountIn);
+        uint256 uniOut = _uniswapQuote(amountIn, false);
+        uint256 aeroOut = _aerodromeQuote(amountIn, false);
         if (aeroOut > uniOut) return (aeroOut, false);
         return (uniOut, true);
     }
 
     /// @dev Uniswap V3 用现货价线性估算，只用于比较两条路径谁更好；
-    ///      单笔超过池子 WETH 余额 1% 时线性估算会严重高估，直接判定「不可、不可用」
-    function _uniswapQuote(uint256 amountIn) internal view returns (uint256) {
+    ///      单笔超过池子 WETH 余额 1% 时线性估算会严重高估，直接判定不可用
+    /// @param wethToWst true = 估算「WETH 换 wstETH」的输出，false = 反向
+    function _uniswapQuote(uint256 amountIn, bool wethToWst) internal view returns (uint256) {
         uint256 poolWeth = weth.balanceOf(address(uniPool));
         if (poolWeth == 0 || amountIn > poolWeth / 100) return 0;
         (uint160 sqrtPriceX96,,,,,,) = uniPool.slot0();
-        uint256 priceX96 = (uint256(sqrtPriceX96) * uint256(sqrtPriceX96)) / Q96;
+        uint256 priceX96 = (uint256(sqrtPriceX96) * uint256(sqrtPriceX96)) / Q96; // token1 per token0
         if (priceX96 == 0) return 0;
         // 1e18 上手续费 0.01%
         uint256 afterFee = (amountIn * 9_999) / 10_000;
+        // price 是 token1/token0：wethIsToken0 时 WETH→wstETH 是乘 price，反向是除
+        if (wethToWst) {
+            return wethIsToken0 ? (afterFee * priceX96) / Q96 : (afterFee * Q96) / priceX96;
+        }
         return wethIsToken0 ? (afterFee * Q96) / priceX96 : (afterFee * priceX96) / Q96;
     }
 
     /// @dev Aerodrome 直接问池子 getAmountOut（含手续费与曲线）
-    function _aerodromeQuote(uint256 amountIn) internal view returns (uint256) {
-        address tokenIn = wethIsToken0 ? address(weth) : address(wsteth);
+    /// @param wethToWst true = 卖出 WETH，false = 卖出 wstETH
+    function _aerodromeQuote(uint256 amountIn, bool wethToWst) internal view returns (uint256) {
+        address tokenIn = wethToWst ? address(weth) : address(wsteth);
         try aeroPool.getAmountOut(amountIn, tokenIn) returns (uint256 out) {
             return out;
         } catch {
