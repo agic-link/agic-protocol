@@ -390,8 +390,8 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
             _svgTopMark()
         );
         string memory serial = string.concat(
-            '<text x="340" y="31" text-anchor="end" font-family="monospace" font-size="10"',
-            ' letter-spacing="1.4" fill="#ffffff" fill-opacity="0.5">#',
+            '<text x="340" y="31" text-anchor="end" font-family="monospace" font-size="11" fill="#ffffff"',
+            ' fill-opacity="0.62">#',
             Strings.toString(tokenId),
             " / ",
             Strings.toString(maxSupply),
@@ -399,8 +399,11 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
         );
         string memory amount = string.concat(
             _svgWeight(weight),
-            '<text x="36" y="196" font-family="monospace" font-size="9" letter-spacing="2.4" fill="#ffffff"',
-            ' fill-opacity="0.5">WEIGHT</text>'
+            '<text x="36" y="150" font-family="monospace" font-size="9" letter-spacing="1.8" fill="#ffffff"',
+            ' fill-opacity="0.5">WEIGHT</text>',
+            '<text x="20" y="204" font-family="monospace" font-size="12" fill="#ffffff" fill-opacity="0.66">',
+            Strings.toString(weight),
+            "x CARD</text>"
         );
         string memory share = _svgShare(weight);
         return string.concat(canvas, watermark, serial, amount, share);
@@ -426,50 +429,57 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
     function _svgShare(uint8 weight) private pure returns (string memory) {
         (, , string memory shareLabel) = _palette(weight);
         return string.concat(
-            '<text x="340" y="116" text-anchor="end" font-family="monospace" font-size="26" font-weight="700"',
+            '<text x="340" y="196" text-anchor="end" font-family="monospace" font-size="15" font-weight="700"',
             ' fill="#ffffff">',
             shareLabel,
             "</text>",
-            '<text x="340" y="134" text-anchor="end" font-family="monospace" font-size="8" letter-spacing="1.2"',
+            '<text x="340" y="210" text-anchor="end" font-family="monospace" font-size="9" letter-spacing="0.9"',
             ' fill="#ffffff" fill-opacity="0.45">OF DIVIDENDS</text>'
         );
     }
 
     /* --------------------------- 卡片主视觉数字 --------------------------- */
 
-    /// @dev 权重是卡片的主视觉。全部字形共用一套斜向骨架（与 logo 的斜带同语言），
-    ///      笔画宽 9 / 字宽 40 ≈ 22%，留足负空间，不糊成一块。
+    /// @dev 权重沿用原来的字号与位置，只是把字体渲染换成手画的圆头笔画，
+    ///      笔画宽 8 / 字宽 40 = 20%，比原来粗一档；曲线用 A 命令画圆弧而不是折线。
     function _svgWeight(uint8 weight) private pure returns (string memory) {
         if (weight >= 10) {
             return string.concat(
-                '<g fill="none" stroke="url(#num)" stroke-width="9" stroke-linecap="round"',
-                ' stroke-linejoin="round" transform="translate(32,70)">',
+                '<g fill="none" stroke="url(#num)" stroke-width="8" stroke-linecap="round"',
+                ' stroke-linejoin="round" transform="translate(28,76) scale(0.78)">',
                 '<path d="',
                 _svgDigit(weight / 10),
-                '"/><path transform="translate(46,0)" d="',
+                '"/><path transform="translate(42,0)" d="',
                 _svgDigit(weight % 10),
                 '"/></g>',
-                _svgCross("118", "96", "26")
+                _svgCross("84", "96", "14", "7")
             );
         }
         return string.concat(
-            '<g fill="none" stroke="url(#num)" stroke-width="9" stroke-linecap="round"',
-            ' stroke-linejoin="round" transform="translate(48,70) scale(1.6)">',
+            '<g fill="none" stroke="url(#num)" stroke-width="8" stroke-linecap="round"',
+            ' stroke-linejoin="round" transform="translate(32,76) scale(0.95)">',
             '<path d="',
             _svgDigit(weight),
             '"/></g>',
-            _svgCross("116", "104", "30")
+            _svgCross("74", "96", "15", "7")
         );
     }
 
-    /// @dev 乘号：两根与数字同粗的圆头线段交叉
-    function _svgCross(string memory x, string memory y, string memory size) private pure returns (string memory) {
+    /// @dev 乘号：两根圆头线段交叉
+    function _svgCross(
+        string memory x,
+        string memory y,
+        string memory size,
+        string memory width
+    ) private pure returns (string memory) {
         return string.concat(
             '<g transform="translate(',
             x,
             " ",
             y,
-            ')" fill="none" stroke="url(#num)" stroke-width="9" stroke-linecap="round">',
+            ')" fill="none" stroke="url(#num)" stroke-width="',
+            width,
+            '" stroke-linecap="round">',
             '<path d="M0 0L',
             size,
             " ",
@@ -482,18 +492,34 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
         );
     }
 
-    /// @dev 斜向骨架字：坐标域 40x62，每个数字 1-2 笔连续折线，转折处圆角（字面量写死避免栈溢出）
+    /// @dev 圆头笔画字形：坐标域 40x62，曲线一律用 A（弧）命令画，不用折线模拟
     function _svgDigit(uint8 d) private pure returns (string memory) {
-        if (d == 1) return "M10 18L26 7L26 55";
-        if (d == 2) return "M9 12L20 6L31 13L31 25L9 48L9 56L31 56";
-        if (d == 3) return "M9 9L29 7L18 31M18 31L30 35L29 50L9 56";
-        if (d == 4) return "M9 6L9 36L31 36M26 6L26 56";
-        if (d == 5) return "M31 7L10 7L10 27L26 27L31 40L28 52L9 56";
-        if (d == 6) return "M31 8L15 10L9 30L9 48L20 56L31 48L31 36L20 30L9 34";
-        if (d == 7) return "M9 7L31 7L17 56";
-        if (d == 8) return "M20 6L10 12L10 26L20 31L30 26L30 12ZM20 31L9 36L9 50L20 56L31 50L31 36Z";
-        if (d == 9) return "M31 22L20 30L9 24L9 12L20 6L31 12L31 40L20 56";
-        return "M20 6L9 12L9 50L20 56L31 50L31 12Z";
+        // 0  椭圆环（两段半弧拼成闭环）
+        if (d == 0) return "M20 7A11 24 0 1 1 20 55A11 24 0 1 1 20 7";
+        // 1  斜起笔 + 竖
+        if (d == 1) return "M12 17L26 7L26 55";
+        // 2  上弧 + 斜下 + 底横
+        if (d == 2) return "M11 14A10 9 0 0 1 31 18L11 52L31 52";
+        // 3  两个开口向右的弧
+        if (d == 3) return "M14 11A13 10 0 0 1 14 31M14 31A13 12 0 0 1 14 53";
+        // 4  斜竖 + 横 + 竖
+        if (d == 4) return "M9 7L9 37L31 37M26 7L26 55";
+        // 5  上横 + 左竖 + 右下的弧
+        if (d == 5) return "M30 9L12 9L12 28A13 13 0 0 1 12 52";
+        // 6  一撇 + 闭环
+        if (d == 6) return "M28 9A18 20 0 0 0 12 31M12 31A12 12 0 0 1 12 55A12 12 0 0 1 12 31";
+        // 7  上横 + 斜下
+        if (d == 7) return "M10 9L30 9L16 53";
+        // 8  上下两个闭环
+        if (d == 8) {
+            return string.concat(
+                "M20 6A10 9 0 1 1 20 24A10 9 0 1 1 20 6",
+                "M20 29A12 11 0 1 1 20 51A12 11 0 1 1 20 29"
+            );
+        }
+        // 9  上环 + 一撇
+        if (d == 9) return "M19 9A12 12 0 0 1 19 33A12 12 0 0 1 19 9M12 53A18 20 0 0 1 28 31";
+        return "M20 7A11 24 0 1 1 20 55A11 24 0 1 1 20 7";
     }
 
     /* ------------------------------ 覆盖 ------------------------------ */
