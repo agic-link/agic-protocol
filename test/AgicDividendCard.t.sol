@@ -18,7 +18,7 @@ contract AgicDividendCardTest is Test {
     function setUp() public {
         weth = new MockERC20("Wrapped Ether", "WETH", 18);
         usdc = new MockERC20("USD Coin", "USDC", 6);
-        card = new AgicDividendCard(address(weth), treasury, "AGIC Dividend Card", "AIC");
+        card = new AgicDividendCard(address(weth), treasury, address(this), "AGIC Dividend Card", "AIC");
 
         card.addTier(1 ether, 1, 12);
         card.addTier(3 ether, 3, 6);

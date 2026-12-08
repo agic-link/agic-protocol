@@ -4,6 +4,9 @@ cache/
 broadcast/
 .deps/
 
+# 本地部署记录（脚本落盘，每个环境不同；真实上线地址写进 docs/deployments.md）
+deployments/
+
 # 依赖以 git submodule 形式固定在 lib/，内容不单独提交
 # lib/
 

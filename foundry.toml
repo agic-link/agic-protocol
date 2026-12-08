@@ -10,7 +10,10 @@ remappings = [
     "forge-std/=lib/forge-std/src/",
     "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
 ]
-fs_permissions = [{ access = "read", path = "./" }]
+fs_permissions = [
+    { access = "read", path = "./" },
+    { access = "read-write", path = "./deployments" },
+]
 gas_reports = ["AgicVault", "PoolRegistry", "AaveV3Adapter", "ERC4626Adapter", "CompoundV3Adapter"]
 
 [fmt]

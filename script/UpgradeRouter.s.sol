@@ -13,6 +13,11 @@ import {AgicFeeRouter} from "../src/AgicFeeRouter.sol";
 ///   $env:CARD=0x...  $env:VAULT_WETH=0x...  $env:VAULT_USDC=0x...
 ///   forge script script/UpgradeRouter.s.sol --rpc-url $env:BASE_RPC_URL --broadcast
 contract UpgradeRouter is Script {
+    /// @dev 同 Deploy.s.sol 的 CREATE2 命名空间；重复跑会因地址已存在而 revert，提示你 bump ns。
+    function _salt(bytes32 namespace_, string memory key) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(namespace_, key));
+    }
+
     function run() external {
         uint256 pk = vm.envUint("PRIVATE_KEY");
         address treasury = vm.envOr("AGIC_TREASURY", vm.addr(pk));
@@ -21,10 +26,12 @@ contract UpgradeRouter is Script {
         address usdcVault = vm.envAddress("VAULT_USDC");
         uint16 wethShareBps = uint16(vm.envOr("CARD_SHARE_WETH_BPS", uint256(6_000)));
         uint16 usdcShareBps = uint16(vm.envOr("CARD_SHARE_USDC_BPS", uint256(6_000)));
+        bytes32 ns = keccak256(bytes(vm.envOr("AGIC_SALT_NS", string("agic-base-v1"))));
 
         vm.startBroadcast(pk);
 
-        AgicFeeRouter router = new AgicFeeRouter(card, treasury);
+        AgicFeeRouter router =
+            new AgicFeeRouter{salt: _salt(ns, "fee-router")}(card, treasury, vm.envOr("AGIC_ADMIN", vm.addr(pk)));
         router.addVenue(wethVault, wethShareBps);
         router.addVenue(usdcVault, usdcShareBps);
 

@@ -43,8 +43,9 @@ contract AgicFeeRouter is Ownable, ReentrancyGuard {
     event VenueSkipped(uint256 indexed index);
     event TreasurySet(address indexed treasury);
 
-    constructor(address cards_, address treasury_) Ownable(msg.sender) {
-        if (cards_ == address(0) || treasury_ == address(0)) revert ZeroAddress();
+    /// @dev owner_ 显式传入，理由同 AgicDividendCard：CREATE2 部署时 msg.sender 是工厂合约。
+    constructor(address cards_, address treasury_, address owner_) Ownable(owner_) {
+        if (cards_ == address(0) || treasury_ == address(0) || owner_ == address(0)) revert ZeroAddress();
         cards = AgicDividendCard(cards_);
         treasury = treasury_;
     }

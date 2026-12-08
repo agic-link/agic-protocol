@@ -69,11 +69,13 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
     event Claimed(address indexed owner, uint256 indexed tokenId, address indexed token, uint256 amount);
     event TreasurySet(address indexed treasury);
 
-    constructor(address paymentToken_, address treasury_, string memory name_, string memory symbol_)
+    /// @dev owner_ 显式传入：CREATE2 部署时 msg.sender 是工厂合约（0x4e59b4…），
+    ///      若用 msg.sender 当 owner，addTier 之类的 onlyOwner 调用会直接 revert。
+    constructor(address paymentToken_, address treasury_, address owner_, string memory name_, string memory symbol_)
         ERC721(name_, symbol_)
-        Ownable(msg.sender)
+        Ownable(owner_)
     {
-        if (paymentToken_ == address(0) || treasury_ == address(0)) revert ZeroAddress();
+        if (paymentToken_ == address(0) || treasury_ == address(0) || owner_ == address(0)) revert ZeroAddress();
         paymentToken = IERC20(paymentToken_);
         treasury = treasury_;
     }
@@ -257,8 +259,7 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
         if (tierId >= _tiers.length) revert TierNotSet();
         Tier storage tier = _tiers[tierId];
         return string.concat(
-            "data:image/svg+xml;base64,",
-            Base64.encode(bytes(_svg(uint256(tier.minted), tier.weight, tier.maxSupply)))
+            "data:image/svg+xml;base64,", Base64.encode(bytes(_svg(uint256(tier.minted), tier.weight, tier.maxSupply)))
         );
     }
 
@@ -490,7 +491,7 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
     }
 
     function _svgShare(uint8 weight) private pure returns (string memory) {
-        (, , string memory shareLabel) = _palette(weight);
+        (,, string memory shareLabel) = _palette(weight);
         return string.concat(
             '<text x="340" y="196" text-anchor="end" font-family="monospace" font-size="15" font-weight="700"',
             ' fill="#ffffff">',

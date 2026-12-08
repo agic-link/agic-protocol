@@ -27,11 +27,10 @@ contract CardForkTest is Test {
         require(block.chainid == BASE_CHAIN_ID, "not Base");
         forked = true;
 
-        card = new AgicDividendCard(WETH, treasury, "AGIC Dividend Card", "AIC");
+        card = new AgicDividendCard(WETH, treasury, address(this), "AGIC Dividend Card", "AIC");
         card.addTier(1 ether, 1, 14);
         card.addTier(3 ether, 3, 7);
         card.addRewardToken(WETH);
-        
 
         deal(WETH, alice, 10 ether);
         deal(WETH, bob, 10 ether);

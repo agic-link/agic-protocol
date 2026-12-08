@@ -13,11 +13,11 @@ contract AgicFeeRouterTest is BaseTest {
     function setUp() public override {
         super.setUp();
 
-        card = new AgicDividendCard(address(usdc), treasury, "AGIC Dividend Card", "AIC");
+        card = new AgicDividendCard(address(usdc), treasury, address(this), "AGIC Dividend Card", "AIC");
         card.addTier(1e6, 1, 12);
         card.addRewardToken(address(usdc));
 
-        router = new AgicFeeRouter(address(card), treasury);
+        router = new AgicFeeRouter(address(card), treasury, address(this));
         router.addVenue(address(vault), 6_000);
 
         vm.prank(admin);
@@ -71,9 +71,9 @@ contract AgicFeeRouterTest is BaseTest {
     /// @notice 卡片没登记该资产时，分给卡片的那部分跳过、其余照常给 treasury，
     ///         不能让一个未注册的 token 把整轮分账卡死
     function test_distribute_does_not_revert_when_card_rejects_asset() public {
-        AgicDividendCard bare = new AgicDividendCard(address(usdc), treasury, "Bare Card", "BARE");
+        AgicDividendCard bare = new AgicDividendCard(address(usdc), treasury, address(this), "Bare Card", "BARE");
         // 故意不 addRewardToken(address(usdc))
-        AgicFeeRouter bareRouter = new AgicFeeRouter(address(bare), treasury);
+        AgicFeeRouter bareRouter = new AgicFeeRouter(address(bare), treasury, address(this));
         bareRouter.addVenue(address(vault), 6_000);
 
         vm.prank(admin);
@@ -95,7 +95,8 @@ contract AgicFeeRouterTest is BaseTest {
         assertEq(usdc.balanceOf(address(bareRouter)), 0);
     }
 
-    function test_pending_shares_view() public {        _deposit(alice, 1_000e6);
+    function test_pending_shares_view() public {
+        _deposit(alice, 1_000e6);
         _rebalance(address(srcA), 1_000e6);
         srcA.simulateYield(100e6);
 
