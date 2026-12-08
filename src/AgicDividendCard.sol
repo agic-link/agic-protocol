@@ -378,12 +378,12 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
             '<rect width="360" height="222" fill="url(#ga)"/>',
             '<rect width="360" height="222" fill="url(#gb)"/>',
             '<g transform="rotate(26 300 0)">',
-            '<rect x="252" y="-130" width="104" height="400" fill="url(#sheen)" opacity="0.45"/>',
+            '<rect x="252" y="-130" width="104" height="400" fill="url(#sheen)" opacity="0.7"/>',
             "</g>"
         );
         string memory watermark = string.concat(
             '<text x="352" y="240" text-anchor="end" font-family="monospace" font-size="80"',
-            ' font-weight="700" letter-spacing="-5" fill="#ffffff" fill-opacity="0.04">AIC</text></g>',
+            ' font-weight="700" letter-spacing="-5" fill="#ffffff" fill-opacity="0.055">AIC</text></g>',
             '<rect x="0.5" y="0.5" width="359" height="221" rx="18" fill="none"',
             ' stroke="#ffffff" stroke-opacity="0.12"/>',
             '<rect width="360" height="1" fill="#ffffff" fill-opacity="0.14"/>',
@@ -398,7 +398,8 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
             "</text>"
         );
         string memory amount = string.concat(
-            _svgWeight(weight),
+            _svgWeightMark(weight),
+            _svgCrossMark(weight),
             '<text x="36" y="150" font-family="monospace" font-size="9" letter-spacing="1.8" fill="#ffffff"',
             ' fill-opacity="0.5">WEIGHT</text>',
             '<text x="20" y="204" font-family="monospace" font-size="12" fill="#ffffff" fill-opacity="0.66">',
@@ -407,6 +408,68 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
         );
         string memory share = _svgShare(weight);
         return string.concat(canvas, watermark, serial, amount, share);
+    }
+
+    /// @dev 主视觉的数字。1、3、5 用手画的圆头笔画；其余数字仍用字体。
+    function _svgWeightMark(uint8 weight) private pure returns (string memory) {
+        if (weight == 1) {
+            return string.concat(
+                '<g fill="none" stroke="url(#num)" stroke-width="8" stroke-linecap="round"',
+                ' stroke-linejoin="round"><path d="M38 99L50 91L50 137"/></g>'
+            );
+        }
+        if (weight == 3) {
+            // 上下两段弧独立控制：上小环、下大环
+            return string.concat(
+                '<g fill="none" stroke="url(#num)" stroke-width="7" stroke-linecap="round"',
+                ' stroke-linejoin="round">',
+                '<path d="M41 105A9 9 0 1 1 50 114"/>',
+                '<path d="M50 114A11 11 0 1 1 39 125"/></g>'
+            );
+        }
+        if (weight == 5) {
+            // 上横 + 左侧小竖；腹部两段弧合为一组，绕小竖下端 (42,110) 顺时针旋转 15°
+            return string.concat(
+                '<g fill="none" stroke="url(#num)" stroke-width="7" stroke-linecap="round"',
+                ' stroke-linejoin="round">',
+                '<path d="M60 97L42 97L42 110"/>',
+                '<g transform="rotate(15 42 110)">',
+                '<path d="M42 110A15 15 0 0 1 66.2 120.2A13 13 0 0 1 45.9 132.3"/></g></g>'
+            );
+        }
+        return string.concat(
+            '<text x="32" y="132" font-family="monospace" font-size="54" font-weight="700"',
+            ' fill="url(#num)">',
+            Strings.toString(weight),
+            "</text>"
+        );
+    }
+
+    /// @dev 乘号：两根圆头线段交叉，位置随数字的字形宽度与底部走
+    function _svgCrossMark(uint8 weight) private pure returns (string memory) {
+        string memory x;
+        string memory y;
+        if (weight == 1) {
+            x = "68";
+            y = "120";
+        } else if (weight == 3) {
+            x = "76";
+            y = "119";
+        } else if (weight == 5) {
+            x = "74";
+            y = "119";
+        } else {
+            x = "69";
+            y = "114";
+        }
+        return string.concat(
+            '<g transform="translate(',
+            x,
+            " ",
+            y,
+            ')" fill="none" stroke="url(#num)" stroke-width="7" stroke-linecap="round">',
+            '<path d="M0 0L15 15"/><path d="M15 0L0 15"/></g>'
+        );
     }
 
     /// @dev 左上角品牌标记：网页 logo 的五段彩带，无描边。
@@ -436,90 +499,6 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
             '<text x="340" y="210" text-anchor="end" font-family="monospace" font-size="9" letter-spacing="0.9"',
             ' fill="#ffffff" fill-opacity="0.45">OF DIVIDENDS</text>'
         );
-    }
-
-    /* --------------------------- 卡片主视觉数字 --------------------------- */
-
-    /// @dev 权重沿用原来的字号与位置，只是把字体渲染换成手画的圆头笔画，
-    ///      笔画宽 8 / 字宽 40 = 20%，比原来粗一档；曲线用 A 命令画圆弧而不是折线。
-    function _svgWeight(uint8 weight) private pure returns (string memory) {
-        if (weight >= 10) {
-            return string.concat(
-                '<g fill="none" stroke="url(#num)" stroke-width="8" stroke-linecap="round"',
-                ' stroke-linejoin="round" transform="translate(28,76) scale(0.78)">',
-                '<path d="',
-                _svgDigit(weight / 10),
-                '"/><path transform="translate(42,0)" d="',
-                _svgDigit(weight % 10),
-                '"/></g>',
-                _svgCross("84", "96", "14", "7")
-            );
-        }
-        return string.concat(
-            '<g fill="none" stroke="url(#num)" stroke-width="8" stroke-linecap="round"',
-            ' stroke-linejoin="round" transform="translate(32,76) scale(0.95)">',
-            '<path d="',
-            _svgDigit(weight),
-            '"/></g>',
-            _svgCross("74", "96", "15", "7")
-        );
-    }
-
-    /// @dev 乘号：两根圆头线段交叉
-    function _svgCross(
-        string memory x,
-        string memory y,
-        string memory size,
-        string memory width
-    ) private pure returns (string memory) {
-        return string.concat(
-            '<g transform="translate(',
-            x,
-            " ",
-            y,
-            ')" fill="none" stroke="url(#num)" stroke-width="',
-            width,
-            '" stroke-linecap="round">',
-            '<path d="M0 0L',
-            size,
-            " ",
-            size,
-            '"/><path d="M',
-            size,
-            " 0L0 ",
-            size,
-            '"/></g>'
-        );
-    }
-
-    /// @dev 圆头笔画字形：坐标域 40x62，曲线一律用 A（弧）命令画，不用折线模拟
-    function _svgDigit(uint8 d) private pure returns (string memory) {
-        // 0  椭圆环（两段半弧拼成闭环）
-        if (d == 0) return "M20 7A11 24 0 1 1 20 55A11 24 0 1 1 20 7";
-        // 1  斜起笔 + 竖
-        if (d == 1) return "M12 17L26 7L26 55";
-        // 2  上弧 + 斜下 + 底横
-        if (d == 2) return "M11 14A10 9 0 0 1 31 18L11 52L31 52";
-        // 3  两个开口向右的弧
-        if (d == 3) return "M14 11A13 10 0 0 1 14 31M14 31A13 12 0 0 1 14 53";
-        // 4  斜竖 + 横 + 竖
-        if (d == 4) return "M9 7L9 37L31 37M26 7L26 55";
-        // 5  上横 + 左竖 + 右下的弧
-        if (d == 5) return "M30 9L12 9L12 28A13 13 0 0 1 12 52";
-        // 6  一撇 + 闭环
-        if (d == 6) return "M28 9A18 20 0 0 0 12 31M12 31A12 12 0 0 1 12 55A12 12 0 0 1 12 31";
-        // 7  上横 + 斜下
-        if (d == 7) return "M10 9L30 9L16 53";
-        // 8  上下两个闭环
-        if (d == 8) {
-            return string.concat(
-                "M20 6A10 9 0 1 1 20 24A10 9 0 1 1 20 6",
-                "M20 29A12 11 0 1 1 20 51A12 11 0 1 1 20 29"
-            );
-        }
-        // 9  上环 + 一撇
-        if (d == 9) return "M19 9A12 12 0 0 1 19 33A12 12 0 0 1 19 9M12 53A18 20 0 0 1 28 31";
-        return "M20 7A11 24 0 1 1 20 55A11 24 0 1 1 20 7";
     }
 
     /* ------------------------------ 覆盖 ------------------------------ */
