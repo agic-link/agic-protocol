@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
+import {IYieldSource} from "./interfaces/IYieldSource.sol";
+import {IApySource} from "./interfaces/IApySource.sol";
+import {IPoolRegistry, PoolConfig} from "./interfaces/IPoolRegistry.sol";
+
+/// @title AgicVault
+/// @notice 单资产收益聚合 vault（ERC-4626）。份额不 rebasing，收益体现在份额价格上。
+/// @dev 资金流：deposit 先留在 vault（idle），由 keeper 通过 rebalance 分配到各收益源；
+///      withdraw 先吃 idle，不足时按 source 顺序调用 maxWithdraw/withdraw 抽回。
+///      暂停只停存款与再平衡，赎回永远可用。
+contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    bytes32 public constant OPERATOR_ROLE = keccak256("AGIC_OPERATOR_ROLE");
+    bytes32 public constant GUARDIAN_ROLE = keccak256("AGIC_GUARDIAN_ROLE");
+    bytes32 public constant FEE_MANAGER_ROLE = keccak256("AGIC_FEE_MANAGER_ROLE");
+
+    uint16 public constant MAX_PERFORMANCE_FEE_BPS = 2_000; // 20%
+    uint16 public constant MAX_NAV_DROP_BPS = 500; // 5%
+    uint16 public constant MAX_POKE_STEP_BPS = 2_500; // 单次 poke 最多搬 25% 总资产
+    uint16 public constant MAX_SOURCE_SHARE_BPS = 5_000; // 单池最多占总资产 50%
+
+    struct RebalanceCall {
+        address source;
+        int256 delta; // >0 存入，<0 取回
+    }
+
+    IPoolRegistry public immutable registry;
+
+    address public treasury;
+    uint16 public performanceFeeBps;
+    uint16 public maxNavDropBps;
+    uint96 public depositCap; // 0 = 不限
+    bool public depositsPaused;
+
+    /// @notice 上次记账的资产基数，用于计算已实现收益（不受存取款干扰）
+    uint256 public accountedAssets;
+
+    uint64 public minRebalanceInterval;
+    uint64 public lastRebalanceAt;
+
+    /// @notice 免许可自动调仓（poke）参数
+    uint64 public minPokeInterval;
+    uint64 public lastPokeAt;
+    uint16 public maxPokeStepBps;
+    uint16 public minApyGainBps;
+    uint16 public maxSourceShareBps;
+
+    address[] private _sources;
+    mapping(address source => bool) public isSource;
+
+    error ZeroAddress();
+    error SourceAlreadyAdded(address source);
+    error SourceNotAdded(address source);
+    error SourceAssetMismatch(address source);
+    error SourceNotListed(address source);
+    error SourceExitOnly(address source);
+    error UnknownSource(address source);
+    error CapExceeded(address source, uint256 cap);
+    error InsufficientLiquidity(uint256 missing);
+    error NavDropTooLarge(uint256 navBefore, uint256 navAfter);
+    error RebalanceCooldown();
+    error SourceNotEmpty(address source);
+    error SourceHasBalance(address source);
+    error FeeTooHigh();
+    error NavDropTooHigh();
+    error NotAuthorized();
+    error PokeDisabled();
+    error PokeParamTooHigh();
+    error LengthMismatch();
+    error WeightsTooHigh();
+
+    event SourceAdded(address indexed source);
+    event SourceRemoved(address indexed source);
+    event Rebalanced(address indexed source, int256 delta);
+    event Poked(address indexed from, address indexed to, uint256 amount);
+    event PokeParamsSet(uint64 interval, uint16 stepBps, uint16 gainBps, uint16 shareBps);
+    event Harvested(uint256 yield, uint256 feeAssets, uint256 feeShares);
+    event TreasurySet(address indexed treasury);
+    event PerformanceFeeSet(uint16 bps);
+    event MaxNavDropSet(uint16 bps);
+    event DepositCapSet(uint256 cap);
+    event MinRebalanceIntervalSet(uint64 seconds_);
+    event DepositsPausedSet(bool paused);
+
+    constructor(
+        IERC20 asset_,
+        string memory name_,
+        string memory symbol_,
+        IPoolRegistry registry_,
+        address admin,
+        address treasury_,
+        uint16 performanceFeeBps_
+    ) ERC4626(asset_) ERC20(name_, symbol_) {
+        if (address(registry_) == address(0) || admin == address(0) || treasury_ == address(0)) {
+            revert ZeroAddress();
+        }
+        if (performanceFeeBps_ > MAX_PERFORMANCE_FEE_BPS) revert FeeTooHigh();
+
+        registry = registry_;
+        treasury = treasury_;
+        performanceFeeBps = performanceFeeBps_;
+        maxNavDropBps = 100; // 默认 1%
+        minRebalanceInterval = 0;
+        minPokeInterval = 1 hours;
+        maxPokeStepBps = 1_000; // 单次最多 10%
+        minApyGainBps = 25; // 至少多 0.25% 才换仓
+        maxSourceShareBps = 3_400; // 单池最多 34%
+
+        _grantRole(DEFAULT_ADMIN_ROLE, admin);
+        _grantRole(OPERATOR_ROLE, admin);
+        _grantRole(GUARDIAN_ROLE, admin);
+        _grantRole(FEE_MANAGER_ROLE, admin);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                            ERC-4626 视图                            */
+    /* ------------------------------------------------------------------ */
+
+    /// @dev 份额精度比资产多 6 位，缓解首存通胀攻击（ERC-4626 推荐做法）
+    function _decimalsOffset() internal pure override returns (uint8) {
+        return 6;
+    }
+
+    function totalAssets() public view override returns (uint256 total) {
+        total = IERC20(asset()).balanceOf(address(this));
+        uint256 len = _sources.length;
+        for (uint256 i; i < len; ++i) {
+            total += IYieldSource(_sources[i]).totalAssets();
+        }
+    }
+
+    function maxDeposit(address) public view override returns (uint256) {
+        if (depositsPaused) return 0;
+        uint256 cap = depositCap;
+        if (cap == 0) return type(uint256).max;
+        uint256 assets = totalAssets();
+        return assets >= cap ? 0 : cap - assets;
+    }
+
+    function maxMint(address receiver) public view override returns (uint256) {
+        uint256 maxAssets = maxDeposit(receiver);
+        if (maxAssets == type(uint256).max) return type(uint256).max;
+        return _convertToShares(maxAssets, Math.Rounding.Floor);
+    }
+
+    function maxWithdraw(address owner) public view override returns (uint256) {
+        uint256 ownerAssets = previewRedeem(balanceOf(owner));
+        uint256 available = IERC20(asset()).balanceOf(address(this));
+        uint256 len = _sources.length;
+        for (uint256 i; i < len; ++i) {
+            available += IYieldSource(_sources[i]).maxWithdraw();
+        }
+        return ownerAssets < available ? ownerAssets : available;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                              存取款                                 */
+    /* ------------------------------------------------------------------ */
+
+    function _deposit(address caller, address receiver, uint256 assets, uint256 shares) internal override nonReentrant {
+        super._deposit(caller, receiver, assets, shares);
+        accountedAssets += assets;
+    }
+
+    function _withdraw(address caller, address receiver, address owner, uint256 assets, uint256 shares)
+        internal
+        override
+        nonReentrant
+    {
+        _ensureLiquidity(assets);
+        super._withdraw(caller, receiver, owner, assets, shares);
+
+        accountedAssets = accountedAssets > assets ? accountedAssets - assets : 0;
+        uint256 remaining = totalAssets();
+        if (accountedAssets > remaining) accountedAssets = remaining;
+    }
+
+    /// @dev 保证 vault 手上有足够 idle 资产完成赎回
+    function _ensureLiquidity(uint256 assets) internal {
+        uint256 idle = IERC20(asset()).balanceOf(address(this));
+        if (idle >= assets) return;
+
+        uint256 needed = assets - idle;
+        uint256 len = _sources.length;
+        for (uint256 i; i < len && needed > 0; ++i) {
+            address source = _sources[i];
+            uint256 available = IYieldSource(source).maxWithdraw();
+            if (available == 0) continue;
+            uint256 amount = available < needed ? available : needed;
+            uint256 received = IYieldSource(source).withdraw(amount, address(this));
+            if (received >= needed) {
+                needed = 0;
+            } else {
+                needed -= received;
+            }
+        }
+        if (needed > 0) revert InsufficientLiquidity(needed);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                              再平衡                                 */
+    /* ------------------------------------------------------------------ */
+
+    /// @notice 按增量计划调仓（operator）。写入顺序无关：合约会先集中撤资，再集中存入。
+    function rebalance(RebalanceCall[] calldata calls) external nonReentrant onlyRole(OPERATOR_ROLE) {
+        uint256 len = calls.length;
+        if (len == 0) return;
+
+        address[] memory sources = new address[](len);
+        int256[] memory deltas = new int256[](len);
+        for (uint256 i; i < len; ++i) {
+            sources[i] = calls[i].source;
+            deltas[i] = calls[i].delta;
+        }
+        _apply(sources, deltas);
+    }
+
+    /// @notice 一次性把多个池子收敛到目标权重（bps，相对当前 NAV）
+    /// @dev 一次交易完成「多池撤资 + 多池存入」，比逐池 poke 省掉 N-1 笔交易的固定开销。
+    ///      权重按当前 NAV 现场换算，因此计划不会因为行情变化而失效；超出 cap 的部分自动截断。
+    function rebalanceTo(address[] calldata sources, uint16[] calldata targetBps)
+        external
+        nonReentrant
+        onlyRole(OPERATOR_ROLE)
+    {
+        uint256 len = sources.length;
+        if (len != targetBps.length) revert LengthMismatch();
+        if (len == 0) return;
+
+        uint256 nav = totalAssets();
+        uint256 totalBps;
+        for (uint256 i; i < len; ++i) {
+            totalBps += targetBps[i];
+        }
+        if (totalBps > 10_000) revert WeightsTooHigh();
+
+        int256[] memory deltas = new int256[](len);
+        for (uint256 i; i < len; ++i) {
+            address source = sources[i];
+            if (!isSource[source]) revert UnknownSource(source);
+            PoolConfig memory cfg = registry.getPoolConfig(address(this), source);
+            if (!cfg.listed) revert SourceNotListed(source);
+
+            uint256 want = (nav * targetBps[i]) / 10_000;
+            if (want > cfg.cap) want = cfg.cap; // 超上限就截断，避免整笔交易失败
+
+            uint256 current = IYieldSource(source).totalAssets();
+            deltas[i] = int256(want) - int256(current);
+        }
+        _apply(sources, deltas);
+    }
+
+    /// @dev 两遍执行：先全部撤资（顺序无关），再全部存入；最后统一校验 NAV 跌幅
+    function _apply(address[] memory sources, int256[] memory deltas) internal {
+        uint256 len = sources.length;
+        uint256 navBefore = totalAssets();
+
+        bool hasDeposit;
+        for (uint256 i; i < len; ++i) {
+            if (deltas[i] > 0) {
+                hasDeposit = true;
+                break;
+            }
+        }
+        if (hasDeposit && minRebalanceInterval != 0) {
+            if (block.timestamp < uint256(lastRebalanceAt) + minRebalanceInterval) revert RebalanceCooldown();
+        }
+
+        // 第一遍：校验 + 撤资
+        for (uint256 i; i < len; ++i) {
+            address source = sources[i];
+            if (!isSource[source]) revert UnknownSource(source);
+
+            PoolConfig memory cfg = registry.getPoolConfig(address(this), source);
+            if (!cfg.listed) revert SourceNotListed(source);
+
+            int256 delta = deltas[i];
+            if (delta > 0) {
+                if (cfg.exitOnly) revert SourceExitOnly(source);
+                uint256 amount = uint256(delta);
+                uint256 current = IYieldSource(source).totalAssets();
+                if (current + amount > cfg.cap) revert CapExceeded(source, cfg.cap);
+            } else if (delta < 0) {
+                uint256 amount = uint256(-delta);
+                uint256 available = IYieldSource(source).maxWithdraw();
+                if (amount > available) revert InsufficientLiquidity(amount - available);
+
+                uint256 received = IYieldSource(source).withdraw(amount, address(this));
+                if (received == 0) revert InsufficientLiquidity(amount);
+                emit Rebalanced(source, delta);
+            }
+        }
+
+        // 第二遍：存入（此时资金已被集中到 idle）
+        for (uint256 i; i < len; ++i) {
+            int256 delta = deltas[i];
+            if (delta <= 0) continue;
+
+            address source = sources[i];
+            uint256 amount = uint256(delta);
+            IERC20(asset()).forceApprove(source, amount);
+            IYieldSource(source).deposit(amount);
+            emit Rebalanced(source, delta);
+        }
+
+        if (hasDeposit) lastRebalanceAt = uint64(block.timestamp);
+
+        uint256 navAfter = totalAssets();
+        uint256 maxDrop = (navBefore * maxNavDropBps) / 10_000;
+        if (navAfter + maxDrop < navBefore) revert NavDropTooLarge(navBefore, navAfter);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                        免许可自动调仓（poke）                        */
+    /* ------------------------------------------------------------------ */
+
+    /// @notice 任何人都可以在冷却结束后调用，把资金朝「年化最高且安全」的池子搬一步
+    /// @dev 目标分配由链上规则唯一确定（不接收调用方传入的计划），因此没有自由度：
+    ///      只能往「风险加权年化最高」的池子搬，且受 cap / 集中度 / 单步额度 / NAV 限制。
+    /// @return from 被撤资的来源（用闲置资金搬时为 0 地址）
+    /// @return to 被存入的目标
+    /// @return amount 实际搬动的资产数量
+    function poke() external nonReentrant returns (address from, address to, uint256 amount) {
+        if (depositsPaused) revert PokeDisabled();
+        if (block.timestamp < uint256(lastPokeAt) + minPokeInterval) revert RebalanceCooldown();
+        lastPokeAt = uint64(block.timestamp);
+
+        uint256 navBefore = totalAssets();
+        if (navBefore == 0) return (address(0), address(0), 0);
+
+        uint256 shareCap = (navBefore * maxSourceShareBps) / 10_000;
+        uint256 stepCap = (navBefore * maxPokeStepBps) / 10_000;
+
+        uint256 bestApy;
+        uint256 bestRoom;
+        bool unknownApy;
+        (to, bestApy, bestRoom, unknownApy) = _bestTarget(shareCap);
+        // 有候选池报不出年化时保持不动，避免把资金投进「看起来最好」其实是未知的池子
+        if (to == address(0) || unknownApy) return (address(0), address(0), 0);
+
+        uint256 idleBefore = IERC20(asset()).balanceOf(address(this));
+        amount = idleBefore < bestRoom ? idleBefore : bestRoom;
+        if (amount > stepCap) amount = stepCap;
+
+        if (amount == 0) {
+            address worst = _worstFunded(bestApy);
+            if (worst == address(0)) return (address(0), address(0), 0);
+
+            uint256 hold = IYieldSource(worst).totalAssets();
+            uint256 available = IYieldSource(worst).maxWithdraw();
+            amount = hold < available ? hold : available;
+            if (amount > bestRoom) amount = bestRoom;
+            if (amount > stepCap) amount = stepCap;
+            if (amount == 0) return (address(0), address(0), 0);
+
+            IYieldSource(worst).withdraw(amount, address(this));
+            from = worst;
+            // 用实际到手的数量，避免赎回损耗被重复计入
+            amount = IERC20(asset()).balanceOf(address(this)) - idleBefore;
+            if (amount > bestRoom) amount = bestRoom;
+            if (amount == 0) {
+                to = address(0);
+                return (from, to, 0);
+            }
+        }
+
+        IERC20(asset()).forceApprove(to, amount);
+        IYieldSource(to).deposit(amount);
+        lastRebalanceAt = uint64(block.timestamp);
+
+        uint256 navAfter = totalAssets();
+        uint256 maxDrop = (navBefore * maxNavDropBps) / 10_000;
+        if (navAfter + maxDrop < navBefore) revert NavDropTooLarge(navBefore, navAfter);
+
+        emit Poked(from, to, amount);
+    }
+
+    /// @dev 选出「风险加权年化最高、且还有额度」的目标池；报不出利率时置 unknownApy
+    function _bestTarget(uint256 shareCap)
+        internal
+        view
+        returns (address best, uint256 bestApy, uint256 bestRoom, bool unknownApy)
+    {
+        uint256 len = _sources.length;
+        for (uint256 i; i < len; ++i) {
+            address source = _sources[i];
+            PoolConfig memory cfg = registry.getPoolConfig(address(this), source);
+            if (!cfg.listed || cfg.exitOnly) continue;
+            if (cfg.riskBps == 0) continue; // 风险权重 0 = 明确不投
+
+            uint256 apy = _sourceApyBps(source);
+            if (apy == 0) {
+                unknownApy = true;
+                continue;
+            }
+
+            uint256 effective = (apy * cfg.riskBps) / 10_000;
+            if (effective <= bestApy) continue;
+
+            uint256 current = IYieldSource(source).totalAssets();
+            uint256 cap = cfg.cap < shareCap ? cfg.cap : shareCap;
+            if (current >= cap) continue;
+
+            best = source;
+            bestApy = effective;
+            bestRoom = cap - current;
+        }
+    }
+
+    /// @dev 选出「风险加权年化比最优池低出 minApyGainBps 以上」且年化最低的资金来源
+    function _worstFunded(uint256 bestEffectiveApy) internal view returns (address worst) {
+        uint256 worstApy = type(uint256).max;
+        uint256 len = _sources.length;
+        for (uint256 i; i < len; ++i) {
+            address source = _sources[i];
+            if (IYieldSource(source).totalAssets() == 0) continue;
+
+            uint256 apy = _sourceApyBps(source);
+            uint256 riskBps = registry.riskBpsOf(address(this), source);
+            uint256 effective = (apy * riskBps) / 10_000;
+            if (effective + minApyGainBps > bestEffectiveApy) continue;
+            if (effective >= worstApy) continue;
+
+            worstApy = effective;
+            worst = source;
+        }
+    }
+
+    function _sourceApyBps(address source) internal view returns (uint256) {
+        (bool ok, bytes memory data) = source.staticcall(abi.encodeWithSelector(IApySource.apyBps.selector));
+        if (!ok || data.length < 32) return 0;
+        return abi.decode(data, (uint256));
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                               收益费                                */
+    /* ------------------------------------------------------------------ */
+
+    /// @notice 结算自上次 harvest 以来的收益，并把绩效费铸成份额给 treasury
+    /// @dev 任何人可调：结果只由链上状态决定，提前结算不会改变累计费用
+    function harvest() external nonReentrant returns (uint256 feeShares) {
+        uint256 gross = totalAssets();
+        uint256 accounted = accountedAssets;
+        if (gross <= accounted) return 0;
+
+        uint256 yield = gross - accounted;
+        uint256 feeAssets = (yield * performanceFeeBps) / 10_000;
+        uint256 supply = totalSupply();
+
+        if (feeAssets > 0 && supply > 0) {
+            uint256 postFeeAssets = gross - feeAssets;
+            feeShares = (feeAssets * supply) / postFeeAssets;
+            if (feeShares > 0) _mint(treasury, feeShares);
+        }
+
+        accountedAssets = gross;
+        emit Harvested(yield, feeAssets, feeShares);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                            收益源管理                               */
+    /* ------------------------------------------------------------------ */
+
+    function addSource(address source) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (source == address(0)) revert ZeroAddress();
+        if (isSource[source]) revert SourceAlreadyAdded(source);
+        if (IYieldSource(source).asset() != asset()) revert SourceAssetMismatch(source);
+        if (!registry.isListed(address(this), source)) revert SourceNotListed(source);
+
+        isSource[source] = true;
+        _sources.push(source);
+        IERC20(asset()).forceApprove(source, type(uint256).max);
+        emit SourceAdded(source);
+    }
+
+    function removeSource(address source) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (!isSource[source]) revert SourceNotAdded(source);
+        if (IYieldSource(source).totalAssets() != 0) revert SourceHasBalance(source);
+
+        uint256 len = _sources.length;
+        for (uint256 i; i < len; ++i) {
+            if (_sources[i] == source) {
+                _sources[i] = _sources[len - 1];
+                _sources.pop();
+                break;
+            }
+        }
+        isSource[source] = false;
+        IERC20(asset()).forceApprove(source, 0);
+        emit SourceRemoved(source);
+    }
+
+    function sources() external view returns (address[] memory) {
+        return _sources;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*                              参数管理                               */
+    /* ------------------------------------------------------------------ */
+
+    function setTreasury(address treasury_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (treasury_ == address(0)) revert ZeroAddress();
+        treasury = treasury_;
+        emit TreasurySet(treasury_);
+    }
+
+    function setPerformanceFee(uint16 bps) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (bps > MAX_PERFORMANCE_FEE_BPS) revert FeeTooHigh();
+        performanceFeeBps = bps;
+        emit PerformanceFeeSet(bps);
+    }
+
+    function setMaxNavDrop(uint16 bps) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (bps > MAX_NAV_DROP_BPS) revert NavDropTooHigh();
+        maxNavDropBps = bps;
+        emit MaxNavDropSet(bps);
+    }
+
+    function setDepositCap(uint96 cap) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        depositCap = cap;
+        emit DepositCapSet(cap);
+    }
+
+    function setMinRebalanceInterval(uint64 seconds_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        minRebalanceInterval = seconds_;
+        emit MinRebalanceIntervalSet(seconds_);
+    }
+
+    /// @notice 调整免许可调仓（poke）的护栏
+    function setPokeParams(uint64 interval, uint16 stepBps, uint16 gainBps, uint16 shareBps)
+        external
+        onlyRole(DEFAULT_ADMIN_ROLE)
+    {
+        if (stepBps > MAX_POKE_STEP_BPS || shareBps > MAX_SOURCE_SHARE_BPS) revert PokeParamTooHigh();
+        minPokeInterval = interval;
+        maxPokeStepBps = stepBps;
+        minApyGainBps = gainBps;
+        maxSourceShareBps = shareBps;
+        emit PokeParamsSet(interval, stepBps, gainBps, shareBps);
+    }
+
+    /// @notice guardian 只能暂停；恢复需要 admin
+    function setDepositsPaused(bool paused) external {
+        if (paused) {
+            if (!hasRole(GUARDIAN_ROLE, msg.sender) && !hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
+                revert NotAuthorized();
+            }
+        } else if (!hasRole(DEFAULT_ADMIN_ROLE, msg.sender)) {
+            revert NotAuthorized();
+        }
+        depositsPaused = paused;
+        emit DepositsPausedSet(paused);
+    }
+}
