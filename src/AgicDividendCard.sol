@@ -398,10 +398,8 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
             "</text>"
         );
         string memory amount = string.concat(
-            '<text x="32" y="132" font-family="monospace" font-size="54" font-weight="700" fill="url(#num)">',
-            Strings.toString(weight),
-            '<tspan font-size="22" dx="3" dy="-3">&#215;</tspan></text>',
-            '<text x="36" y="150" font-family="monospace" font-size="9" letter-spacing="1.8" fill="#ffffff"',
+            _svgWeight(weight),
+            '<text x="36" y="152" font-family="monospace" font-size="9" letter-spacing="1.8" fill="#ffffff"',
             ' fill-opacity="0.5">WEIGHT</text>',
             '<text x="20" y="204" font-family="monospace" font-size="12" fill="#ffffff" fill-opacity="0.66">',
             Strings.toString(weight),
@@ -438,6 +436,65 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
             '<text x="340" y="210" text-anchor="end" font-family="monospace" font-size="9" letter-spacing="0.9"',
             ' fill="#ffffff" fill-opacity="0.45">OF DIVIDENDS</text>'
         );
+    }
+
+    /* --------------------------- 卡片主视觉数字 --------------------------- */
+
+    /// @dev 把权重画成粗圆角条（七段式），和左上角 logo 的笔画风格保持一致。
+    function _svgWeight(uint8 weight) private pure returns (string memory) {
+        if (weight >= 10) {
+            return string.concat(
+                '<g fill="none" stroke="url(#num)" stroke-width="10" stroke-linecap="round"',
+                ' stroke-linejoin="round">',
+                _svgDigitAt(_svgDigit(weight / 10), 34),
+                _svgDigitAt(_svgDigit(weight % 10), 82),
+                "</g>",
+                _svgCross(130, 92)
+            );
+        }
+        return string.concat(
+            '<g fill="none" stroke="url(#num)" stroke-width="10" stroke-linecap="round"',
+            ' stroke-linejoin="round">',
+            _svgDigitAt(_svgDigit(weight), 34),
+            "</g>",
+            _svgCross(82, 92)
+        );
+    }
+
+    function _svgDigitAt(string memory d, uint256 x) private pure returns (string memory) {
+        return string.concat('<path transform="translate(', Strings.toString(x), ',72)" d="', d, '"/>');
+    }
+
+    /// @dev 乘号：两根更粗的圆头粗线交叉
+    function _svgCross(uint256 x, uint256 y) private pure returns (string memory) {
+        return string.concat(
+            '<g transform="translate(',
+            Strings.toString(x),
+            " ",
+            Strings.toString(y),
+            ')" fill="none" stroke="url(#num)" stroke-width="9" stroke-linecap="round">',
+            '<path d="M0 0L22 22"/><path d="M22 0L0 22"/></g>'
+        );
+    }
+
+    /// @dev 七段式数字的路径串：坐标域 40x62，每段是一条圆头粗线（全部写成字面量，避免栈溢出）
+    function _svgDigit(uint8 d) private pure returns (string memory) {
+        // a=M8 3L32 3  b=M37 8L37 28  c=M37 34L37 54  d=M8 59L32 59
+        // e=M3 34L3 54  f=M3 8L3 28   g=M8 31L32 31
+        if (d == 1) return "M14 15L33 4L33 58";
+        if (d == 2) return "M8 3L32 3M37 8L37 28M8 31L32 31M3 34L3 54M8 59L32 59";
+        if (d == 3) return "M8 3L32 3M37 8L37 28M8 31L32 31M37 34L37 54M8 59L32 59";
+        if (d == 4) return "M3 8L3 28M8 31L32 31M37 8L37 28M37 34L37 54";
+        if (d == 5) return "M8 3L32 3M3 8L3 28M8 31L32 31M37 34L37 54M8 59L32 59";
+        if (d == 6) return "M8 3L32 3M3 8L3 28M8 31L32 31M3 34L3 54M37 34L37 54M8 59L32 59";
+        if (d == 7) return "M8 3L32 3M37 8L37 28M37 34L37 54";
+        if (d == 8) {
+            return string.concat(
+                "M8 3L32 3M37 8L37 28M8 31L32 31M37 34L37 54M8 59L32 59M3 34L3 54M3 8L3 28"
+            );
+        }
+        if (d == 9) return "M8 3L32 3M37 8L37 28M8 31L32 31M37 34L37 54M8 59L32 59M3 8L3 28";
+        return "M8 3L32 3M37 8L37 28M37 34L37 54M8 59L32 59M3 34L3 54M3 8L3 28";
     }
 
     /* ------------------------------ 覆盖 ------------------------------ */
