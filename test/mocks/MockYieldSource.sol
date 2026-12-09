@@ -13,6 +13,7 @@ contract MockYieldSource is IYieldSource, IApySource {
     address public immutable vault;
     uint256 public penaltyBps;
     uint256 public reportedApyBps;
+    bool public depositReverts;
 
     constructor(address asset_, address vault_) {
         underlying = IERC20(asset_);
@@ -26,6 +27,11 @@ contract MockYieldSource is IYieldSource, IApySource {
 
     function setPenalty(uint256 bps) external {
         penaltyBps = bps;
+    }
+
+    /// @notice 模拟上游池子坏掉（满仓/暂停/被攻破），用于验证 vault 的单池容错
+    function setDepositRevert(bool value) external {
+        depositReverts = value;
     }
 
     function setApyBps(uint256 bps) external {
@@ -49,6 +55,7 @@ contract MockYieldSource is IYieldSource, IApySource {
     }
 
     function deposit(uint256 assets) external onlyVault returns (uint256) {
+        require(!depositReverts, "deposit reverted");
         underlying.transferFrom(vault, address(this), assets);
         return assets;
     }

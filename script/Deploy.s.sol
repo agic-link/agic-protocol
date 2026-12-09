@@ -12,6 +12,7 @@ import {AaveV3Adapter} from "../src/adapters/AaveV3Adapter.sol";
 import {CompoundV3Adapter} from "../src/adapters/CompoundV3Adapter.sol";
 import {CompoundV2Adapter} from "../src/adapters/CompoundV2Adapter.sol";
 import {ERC4626Adapter} from "../src/adapters/ERC4626Adapter.sol";
+import {TargetWeightStrategy} from "../src/strategy/TargetWeightStrategy.sol";
 
 /// @notice Base 部署脚本（fork 本地演练 / 未来测试网）
 /// 用法：
@@ -154,6 +155,12 @@ contract Deploy is Script {
         // 生产环境应把 admin 转给 timelock，这里只做演示，保持部署者
         vm.stopBroadcast();
 
+        // 分配策略：vault 里只存它的地址，换配比逻辑 = 换这个地址
+        TargetWeightStrategy strategy = new TargetWeightStrategy{salt: _salt(ns, "allocation-strategy")}(admin);
+        wethVault.setStrategy(address(strategy));
+        usdcVault.setStrategy(address(strategy));
+        console2.log("Allocation strategy:", address(strategy));
+
         console2.log("PoolRegistry:", address(registry));
         console2.log("WETH vault:", address(wethVault));
         console2.log("USDC vault:", address(usdcVault));
@@ -170,6 +177,7 @@ contract Deploy is Script {
         vm.serializeAddress("agic", "wethVault", address(wethVault));
         vm.serializeAddress("agic", "usdcVault", address(usdcVault));
         vm.serializeAddress("agic", "dividendCard", address(card));
+        vm.serializeAddress("agic", "strategy", address(strategy));
         string memory json = vm.serializeAddress("agic", "feeRouter", address(router));
 
         vm.createDir("./deployments", true);

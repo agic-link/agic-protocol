@@ -12,11 +12,13 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IYieldSource} from "./interfaces/IYieldSource.sol";
 import {IApySource} from "./interfaces/IApySource.sol";
 import {IPoolRegistry, PoolConfig} from "./interfaces/IPoolRegistry.sol";
+import {IAllocationStrategy} from "./interfaces/IAllocationStrategy.sol";
 
 /// @title AgicVault
 /// @notice 单资产收益聚合 vault（ERC-4626）。份额不 rebasing，收益体现在份额价格上。
-/// @dev 资金流：deposit 先留在 vault（idle），由 keeper 通过 rebalance 分配到各收益源；
-///      withdraw 先吃 idle，不足时按 source 顺序调用 maxWithdraw/withdraw 抽回。
+/// @dev 资金流：**存款当场按策略给的目标占比铺进各池子**（不再留 idle 等 keeper），
+///      只保留 allocBufferBps 的赎回缓冲；withdraw 先吃 idle，不足时按 source 顺序抽回。
+///      策略本身是可替换的合约地址（`strategy`），换配比逻辑 = 换地址，资金与份额合约不动。
 ///      暂停只停存款与再平衡，赎回永远可用。
 contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -35,6 +37,12 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     }
 
     IPoolRegistry public immutable registry;
+
+    /// @notice 分配策略台约。只算「每个池该占多少 bps」，不碰钱；admin 可随时换。
+    ///         地址为 0 时回到旧行为（存款全留 idle，等 keeper 调仓）。
+    IAllocationStrategy public strategy;
+    /// @notice 存款后故意留作赎回缓冲的比例（bps，默认 50 = 0.5%）
+    uint16 public allocBufferBps;
 
     address public treasury;
     uint16 public performanceFeeBps;
@@ -97,6 +105,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     event TradingHaltedSet(bool halted);
     event EmergencyWithdrawn(address indexed source, uint256 received);
     event TokenRescued(address indexed token, address indexed to, uint256 amount);
+    event StrategySet(address indexed strategy);
+    event AllocBufferSet(uint16 bps);
 
     constructor(
         IERC20 asset_,
@@ -121,6 +131,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
         maxPokeStepBps = 1_000; // 单次最多 10%
         minApyGainBps = 25; // 至少多 0.25% 才换仓
         maxSourceShareBps = 3_400; // 单池最多 34%
+        allocBufferBps = 50; // 存款后留 0.5% 作赎回缓冲
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(OPERATOR_ROLE, admin);
@@ -175,6 +186,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     function _deposit(address caller, address receiver, uint256 assets, uint256 shares) internal override nonReentrant {
         super._deposit(caller, receiver, assets, shares);
         accountedAssets += assets;
+        // 钱一进来就直接按策略铺进池子，不留闲置
+        _allocate();
     }
 
     function _withdraw(address caller, address receiver, address owner, uint256 assets, uint256 shares)
@@ -516,6 +529,99 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     }
 
     /* ------------------------------------------------------------------ */
+    /*                         存款后自动分配                            */
+    /* ------------------------------------------------------------------ */
+
+    /// @notice 手动触发一次「按策略铺满」（写入路径不会自动跑，除非有人存钱或调这个）
+    /// @dev 免许可：目标占比由策略合约唯一确定，调用者无法指定任何参数
+    function allocate() external nonReentrant {
+        if (tradingHalted) revert TradingHalted();
+        _allocate();
+    }
+
+    /// @dev 按策略给的目标 bps 把 idle 资金铺进各池子。
+    ///      单个池子失败（上游满仓 / 暂停 / 适配器异常）只跳过它，不会拖垮整笔存款。
+    function _allocate() internal {
+        IAllocationStrategy strat = strategy;
+        if (address(strat) == address(0)) return;
+
+        uint256 len = _sources.length;
+        if (len == 0) return;
+
+        address[] memory srcs = new address[](len);
+        for (uint256 i; i < len; ++i) srcs[i] = _sources[i];
+
+        uint16[] memory bps;
+        try strat.targets(address(this), srcs) returns (uint16[] memory t) {
+            bps = t;
+        } catch {
+            return; // 策略异常就保持原状，不让存款回滚
+        }
+        if (bps.length != len) return;
+
+        uint256 nav = totalAssets();
+        if (nav == 0) return;
+
+        uint256 idle = IERC20(asset()).balanceOf(address(this));
+        if (idle == 0) return;
+
+        // 只把「超出缓冲」的部分投出去；缓冲留在 vault 里应对赎回
+        uint256 buffer = (nav * allocBufferBps) / 10_000;
+        uint256 budget = idle > buffer ? idle - buffer : 0;
+        if (budget == 0) return;
+
+        uint256 shareCap = (nav * maxSourceShareBps) / 10_000;
+        uint256 spent;
+
+        for (uint256 i; i < len && spent < budget; ++i) {
+            spent += _tryAllocate(srcs[i], bps[i], nav, shareCap, budget - spent);
+        }
+
+        if (spent > 0) lastRebalanceAt = uint64(block.timestamp);
+
+        // 仍然守一道 NAV 跌幅：适配器抽风导致资产变少就回滚存款
+        uint256 navAfter = totalAssets();
+        if (navAfter + (nav * maxNavDropBps) / 10_000 < nav) revert NavDropTooLarge(nav, navAfter);
+    }
+
+    /// @dev 把单个池子补到目标占比，返回实际投出去的数量。
+    ///      任何一道限制（集中度 / 上游 cap / 预算 / exitOnly）只截断不报错。
+    function _tryAllocate(address source, uint16 target, uint256 nav, uint256 shareCap, uint256 left)
+        private
+        returns (uint256 delta)
+    {
+        if (target == 0 || left == 0) return 0;
+
+        PoolConfig memory cfg = registry.getPoolConfig(address(this), source);
+        if (!cfg.listed || cfg.exitOnly || cfg.riskBps == 0) return 0;
+
+        uint256 current = IYieldSource(source).totalAssets();
+        uint256 want = (nav * target) / 10_000;
+        if (want <= current) return 0;
+
+        delta = want - current;
+        if (current >= shareCap || current >= cfg.cap) return 0;
+
+        uint256 shareRoom = shareCap - current;
+        if (delta > shareRoom) delta = shareRoom;
+
+        uint256 capRoom = uint256(cfg.cap) - current;
+        if (delta > capRoom) delta = capRoom;
+
+        if (delta > left) delta = left;
+        if (delta == 0) return 0;
+
+        IERC20 token = IERC20(asset());
+        token.forceApprove(source, delta);
+        try IYieldSource(source).deposit(delta) {
+            emit Rebalanced(source, int256(delta));
+        } catch {
+            delta = 0; // 单个池子出事不影响其它池子，也不会让存款失败
+        }
+        token.forceApprove(source, 0);
+    }
+
+    /* ------------------------------------------------------------------ */
     /*                              参数管理                               */
     /* ------------------------------------------------------------------ */
 
@@ -523,6 +629,18 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
         if (treasury_ == address(0)) revert ZeroAddress();
         treasury = treasury_;
         emit TreasurySet(treasury_);
+    }
+
+    /// @notice 换分配策略：只改地址，资金与份额完全不动
+    function setStrategy(address strategy_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        strategy = IAllocationStrategy(strategy_);
+        emit StrategySet(strategy_);
+    }
+
+    function setAllocBuffer(uint16 bps) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (bps > 1_000) revert FeeTooHigh(); // 缓冲最多 10%
+        allocBufferBps = bps;
+        emit AllocBufferSet(bps);
     }
 
     function setPerformanceFee(uint16 bps) external onlyRole(DEFAULT_ADMIN_ROLE) {
