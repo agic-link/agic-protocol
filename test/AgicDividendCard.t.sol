@@ -190,15 +190,18 @@ contract AgicDividendCardTest is Test {
         assertEq(weth.balanceOf(alice), 1_000 ether - 1 ether);
     }
 
-    function test_claim_without_rewards_reverts() public {
+    function test_claim_without_rewards_returns_zero() public {
         uint256 tokenId = _mint(alice, 0);
-        vm.prank(alice);
-        vm.expectRevert(AgicDividendCard.NoRewards.selector);
-        card.claim(tokenId, address(weth));
 
         vm.prank(alice);
-        vm.expectRevert(AgicDividendCard.NoRewards.selector);
-        card.claimAll(tokenId);
+        assertEq(card.claim(tokenId, address(weth)), 0);
+
+        vm.prank(alice);
+        assertEq(card.claimAll(tokenId), 0);
+
+        // 名单外的资产同样返回 0
+        vm.prank(alice);
+        assertEq(card.claim(tokenId, address(0xdead)), 0);
     }
 
     function test_claim_all_tokens_sweeps_every_card() public {

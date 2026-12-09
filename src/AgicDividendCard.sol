@@ -62,7 +62,6 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard,
     error ZeroAddress();
     error TierNotSet();
     error SoldOut();
-    error NoRewards();
     error NotCardOwner();
     error InvalidShare();
     error NotWethPayment();
@@ -185,10 +184,11 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard,
 
     /// @notice 领取单张卡某个资产的待领分红
     /// @dev 不限制调用者：收益永远打给卡片当前所有者，所以任何人都能代领（代付 gas）
+    ///      待领为 0 时也正常返回 0，不 revert（前端不需要任何预判）
     function claim(uint256 tokenId, address token) external nonReentrant returns (uint256 amount) {
         address cardOwner = ownerOf(tokenId);
         amount = pendingOf(tokenId, token);
-        if (amount == 0) revert NoRewards();
+        if (amount == 0) return 0;
 
         rewardDebt[tokenId][token] = (uint256(_tiers[tierOf[tokenId]].weight) * accPerWeight[token]) / ACC_PRECISION;
         claimedAmount[tokenId][token] += amount;
@@ -213,8 +213,6 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard,
             total += amount;
             emit Claimed(cardOwner, tokenId, token, amount);
         }
-
-        if (total == 0) revert NoRewards();
     }
 
     /// @notice 一次领走多张卡上的全部资产（前端「全部领取」只发一笔交易）
@@ -236,8 +234,6 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard,
                 emit Claimed(cardOwner, tokenId, token, amount);
             }
         }
-
-        if (total == 0) revert NoRewards();
     }
 
     /* ------------------------------- 视图 ------------------------------- */
