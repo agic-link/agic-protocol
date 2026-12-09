@@ -223,26 +223,26 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
         uint256 len = calls.length;
         if (len == 0) return;
 
-        address[] memory sources = new address[](len);
+        address[] memory srcs = new address[](len);
         int256[] memory deltas = new int256[](len);
         for (uint256 i; i < len; ++i) {
-            sources[i] = calls[i].source;
+            srcs[i] = calls[i].source;
             deltas[i] = calls[i].delta;
         }
-        _apply(sources, deltas);
+        _apply(srcs, deltas);
     }
 
     /// @notice 一次性把多个池子收敛到目标权重（bps，相对当前 NAV）
     /// @dev 一次交易完成「多池撤资 + 多池存入」，比逐池 poke 省掉 N-1 笔交易的固定开销。
     ///      权重按当前 NAV 现场换算，因此计划不会因为行情变化而失效；超出 cap 的部分自动截断。
-    function rebalanceTo(address[] calldata sources, uint16[] calldata targetBps)
+    function rebalanceTo(address[] calldata srcs, uint16[] calldata targetBps)
         external
         nonReentrant
         onlyRole(OPERATOR_ROLE)
     {
         if (tradingHalted) revert TradingHalted();
         if (depositsPaused) revert PokeDisabled();
-        uint256 len = sources.length;
+        uint256 len = srcs.length;
         if (len != targetBps.length) revert LengthMismatch();
         if (len == 0) return;
 
@@ -255,7 +255,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
 
         int256[] memory deltas = new int256[](len);
         for (uint256 i; i < len; ++i) {
-            address source = sources[i];
+            address source = srcs[i];
             if (!isSource[source]) revert UnknownSource(source);
             PoolConfig memory cfg = registry.getPoolConfig(address(this), source);
             if (!cfg.listed) revert SourceNotListed(source);
@@ -266,12 +266,12 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
             uint256 current = IYieldSource(source).totalAssets();
             deltas[i] = int256(want) - int256(current);
         }
-        _apply(sources, deltas);
+        _apply(srcs, deltas);
     }
 
     /// @dev 两遍执行：先全部撤资（顺序无关），再全部存入；最后统一校验 NAV 跌幅
-    function _apply(address[] memory sources, int256[] memory deltas) internal {
-        uint256 len = sources.length;
+    function _apply(address[] memory srcs, int256[] memory deltas) internal {
+        uint256 len = srcs.length;
         uint256 navBefore = totalAssets();
         bool hasDeposit;
         for (uint256 i; i < len; ++i) {
@@ -286,7 +286,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
 
         // 第一遍：校验 + 撤资
         for (uint256 i; i < len; ++i) {
-            address source = sources[i];
+            address source = srcs[i];
             if (!isSource[source]) revert UnknownSource(source);
 
             PoolConfig memory cfg = registry.getPoolConfig(address(this), source);
@@ -314,7 +314,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
             int256 delta = deltas[i];
             if (delta <= 0) continue;
 
-            address source = sources[i];
+            address source = srcs[i];
             uint256 amount = uint256(delta);
             IERC20(asset()).forceApprove(source, amount);
             IYieldSource(source).deposit(amount);

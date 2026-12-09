@@ -69,12 +69,14 @@ contract Deploy is Script {
             new AaveV3Adapter{salt: _salt(ns, "weth-aave")}(address(wethVault), AAVE_POOL, WETH, A_BAS_WETH);
         registry.listPool(address(wethVault), address(wethAave), type(uint96).max);
         wethVault.addSource(address(wethAave));
+        vm.serializeAddress("agic", "wethAaveAdapter", address(wethAave));
 
         {
             AaveV3Adapter usdcAave =
                 new AaveV3Adapter{salt: _salt(ns, "usdc-aave")}(address(usdcVault), AAVE_POOL, USDC, A_BAS_USDC);
             registry.listPool(address(usdcVault), address(usdcAave), type(uint96).max);
             usdcVault.addSource(address(usdcAave));
+            vm.serializeAddress("agic", "usdcAaveAdapter", address(usdcAave));
             console2.log("USDC Aave adapter:", address(usdcAave));
         }
         {
@@ -82,6 +84,7 @@ contract Deploy is Script {
                 new CompoundV3Adapter{salt: _salt(ns, "usdc-comet")}(address(usdcVault), COMET_USDC, USDC);
             registry.listPool(address(usdcVault), address(usdcComet), type(uint96).max);
             usdcVault.addSource(address(usdcComet));
+            vm.serializeAddress("agic", "usdcCometAdapter", address(usdcComet));
             console2.log("USDC Comet adapter:", address(usdcComet));
         }
         {
@@ -92,6 +95,7 @@ contract Deploy is Script {
             // 抵押物 cbBTC 91% / WETH 7%，单一市场集中度高，略微折价
             registry.setRiskBps(address(usdcVault), address(usdcMorpho), 8_000);
             usdcMorpho.record(); // 打一个份额价基准，12 小时后第二次采样才有年化
+            vm.serializeAddress("agic", "usdcMorphoAdapter", address(usdcMorpho));
             console2.log("USDC Morpho adapter:", address(usdcMorpho));
         }
         {
@@ -103,6 +107,7 @@ contract Deploy is Script {
             // 抵押物以 cbXRP/cbLTC/cbADA 为主（白名单占比 ~3%），风险权重压到一半
             registry.setRiskBps(address(usdcVault), address(usdcSteakhouse), 5_000);
             usdcSteakhouse.record();
+            vm.serializeAddress("agic", "usdcSteakhouseAdapter", address(usdcSteakhouse));
             console2.log("USDC Steakhouse adapter:", address(usdcSteakhouse));
         }
         {
@@ -113,6 +118,7 @@ contract Deploy is Script {
             // cbXRP 占 62%，cbBTC 占 32%
             registry.setRiskBps(address(usdcVault), address(usdcYearn), 5_500);
             usdcYearn.record();
+            vm.serializeAddress("agic", "usdcYearnAdapter", address(usdcYearn));
             console2.log("USDC Yearn adapter:", address(usdcYearn));
         }
 
@@ -123,6 +129,7 @@ contract Deploy is Script {
                 new CompoundV2Adapter{salt: _salt(ns, "weth-moonwell")}(address(wethVault), moonwellWeth, WETH);
             registry.listPool(address(wethVault), address(wethMoonwell), type(uint96).max);
             wethVault.addSource(address(wethMoonwell));
+            vm.serializeAddress("agic", "wethMoonwellAdapter", address(wethMoonwell));
             console2.log("WETH Moonwell adapter:", address(wethMoonwell));
         }
 
@@ -154,14 +161,14 @@ contract Deploy is Script {
         console2.log("Dividend card:", address(card));
         console2.log("Fee router:", address(router));
 
-        // 地址落盘：前端 `npm run deploy:sync` 直接读这个文件，不再手抄 .env
+        // 地址落盘：前端 `npm run deploy:sync`、demo 引导脚本都直接读这个文件，不再手抄 .env
         vm.serializeUint("agic", "chainId", block.chainid);
+        vm.serializeUint("agic", "blockNumber", block.number);
         vm.serializeString("agic", "saltNamespace", saltNs);
         vm.serializeAddress("agic", "deployer", deployer);
         vm.serializeAddress("agic", "poolRegistry", address(registry));
         vm.serializeAddress("agic", "wethVault", address(wethVault));
         vm.serializeAddress("agic", "usdcVault", address(usdcVault));
-        vm.serializeAddress("agic", "wethAaveAdapter", address(wethAave));
         vm.serializeAddress("agic", "dividendCard", address(card));
         string memory json = vm.serializeAddress("agic", "feeRouter", address(router));
 
