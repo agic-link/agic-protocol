@@ -12,7 +12,7 @@ import {AaveV3Adapter} from "../src/adapters/AaveV3Adapter.sol";
 import {CompoundV3Adapter} from "../src/adapters/CompoundV3Adapter.sol";
 import {CompoundV2Adapter} from "../src/adapters/CompoundV2Adapter.sol";
 import {ERC4626Adapter} from "../src/adapters/ERC4626Adapter.sol";
-import {TargetWeightStrategy} from "../src/strategy/TargetWeightStrategy.sol";
+import {RiskWeightedStrategy} from "../src/strategy/RiskWeightedStrategy.sol";
 
 /// @notice Base 部署脚本（fork 本地演练 / 未来测试网）
 /// 用法：
@@ -153,9 +153,12 @@ contract Deploy is Script {
         usdcVault.setTreasury(address(router));
 
         // 分配策略：vault 里只存它的地址，换配比逻辑 = 换这个地址
+        // 默认用 RiskWeightedStrategy —— 配比 = 各池 riskBps 归一化（风险权重就是配比）
+        // 想改成手工权重表就换 TargetWeightStrategy（见 ConfigureStrategy.s.sol）
         // ⚠️ 必须在 broadcast 内创建/调用，否则 msg.sender 是脚本合约，admin 权限不过
         {
-            TargetWeightStrategy strategy = new TargetWeightStrategy{salt: _salt(ns, "allocation-strategy")}(admin);
+            RiskWeightedStrategy strategy =
+                new RiskWeightedStrategy{salt: _salt(ns, "risk-strategy")}(registry, admin);
             wethVault.setStrategy(address(strategy));
             usdcVault.setStrategy(address(strategy));
             vm.serializeAddress("agic", "strategy", address(strategy));
