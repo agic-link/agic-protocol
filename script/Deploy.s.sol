@@ -8,7 +8,6 @@ import {AgicVault} from "../src/AgicVault.sol";
 import {PoolRegistry} from "../src/PoolRegistry.sol";
 import {AgicDividendCard} from "../src/AgicDividendCard.sol";
 import {AgicFeeRouter} from "../src/AgicFeeRouter.sol";
-import {AgicZap, IWETHLike} from "../src/AgicZap.sol";
 import {AaveV3Adapter} from "../src/adapters/AaveV3Adapter.sol";
 import {CompoundV3Adapter} from "../src/adapters/CompoundV3Adapter.sol";
 import {CompoundV2Adapter} from "../src/adapters/CompoundV2Adapter.sol";
@@ -164,13 +163,6 @@ contract Deploy is Script {
             usdcVault.setStrategy(address(strategy));
             vm.serializeAddress("agic", "strategy", address(strategy));
             console2.log("Allocation strategy:", address(strategy));
-        }
-
-        // 代付入口：把「ETH→WETH + 授权 + 存入/买卡」压成一笔交易（钱包只弹一次）
-        {
-            AgicZap zap = new AgicZap{salt: _salt(ns, "zap")}(IWETHLike(WETH));
-            vm.serializeAddress("agic", "zap", address(zap));
-            console2.log("AgicZap:", address(zap));
         }
 
         // 生产环境应把 admin 转给 timelock，这里只做演示，保持部署者

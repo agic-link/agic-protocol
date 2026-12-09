@@ -13,6 +13,11 @@ import {IYieldSource} from "./interfaces/IYieldSource.sol";
 import {IApySource} from "./interfaces/IApySource.sol";
 import {IPoolRegistry, PoolConfig} from "./interfaces/IPoolRegistry.sol";
 import {IAllocationStrategy} from "./interfaces/IAllocationStrategy.sol";
+import {Multicall} from "./base/Multicall.sol";
+
+interface IWETHDeposit {
+    function deposit() external payable;
+}
 
 /// @title AgicVault
 /// @notice 单资产收益聚合 vault（ERC-4626）。份额不 rebasing，收益体现在份额价格上。
@@ -20,7 +25,9 @@ import {IAllocationStrategy} from "./interfaces/IAllocationStrategy.sol";
 ///      只保留 allocBufferBps 的赎回缓冲；withdraw 先吃 idle，不足时按 source 顺序抽回。
 ///      策略本身是可替换的合约地址（`strategy`），换配比逻辑 = 换地址，资金与份额合约不动。
 ///      暂停只停存款与再平衡，赎回永远可用。
-contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
+/// @dev 集成了 `Multicall`：ETH 金库可以直接给 ETH 存（`depositEth`），
+///      多个动作也能合成一笔交易，不用再另发一个聚合合约。
+contract AgicVault is ERC4626, AccessControl, ReentrancyGuard, Multicall {
     using SafeERC20 for IERC20;
 
     bytes32 public constant OPERATOR_ROLE = keccak256("AGIC_OPERATOR_ROLE");
@@ -89,6 +96,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
     error LengthMismatch();
     error WeightsTooHigh();
     error TradingHalted();
+    error ZeroAssets();
+    error NotWethVault();
 
     event SourceAdded(address indexed source);
     event SourceRemoved(address indexed source);
@@ -185,9 +194,51 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard {
 
     function _deposit(address caller, address receiver, uint256 assets, uint256 shares) internal override nonReentrant {
         super._deposit(caller, receiver, assets, shares);
+        _afterDeposit(assets);
+    }
+
+    /// @dev 钱一进来就直接按策略铺进池子，不留闲置
+    function _afterDeposit(uint256 assets) private {
         accountedAssets += assets;
-        // 钱一进来就直接按策略铺进池子，不留闲置
         _allocate();
+    }
+
+    /// @notice 用 ETH 存入（仅 WETH 金库）。
+    /// @dev ETH 与钱包里的 WETH 可以混用：msg.value 先 wrap，差额再从钱包 `transferFrom`。
+    ///      这样「一笔交易完成存入」而不需要先 wrap + approve 两笔。
+    ///      在 `multicall` 里调用时，msg.value 由 `budgeted` 统一记账分配。
+    function depositEth(uint256 assets, address receiver)
+        external
+        payable
+        nonReentrant
+        budgeted
+        returns (uint256 shares)
+    {
+        if (assets == 0) revert ZeroAssets();
+        if (receiver == address(0)) revert ZeroAddress();
+
+        uint256 cap = maxDeposit(receiver);
+        if (assets > cap) revert CapExceeded(address(this), cap);
+
+        // 先算份额：此时资产还没进来，价格才是对的
+        shares = previewDeposit(assets);
+
+        uint256 fromEth = _takeEth(assets);
+        if (fromEth > 0) {
+            // asset 不是 WETH（如 USDC 金库）会在这里 revert
+            try IWETHDeposit(asset()).deposit{value: fromEth}() {}
+            catch {
+                revert NotWethVault();
+            }
+        }
+
+        // 内部已经拿到 fromEth 的 WETH，剩下的用钱包里的 WETH 补
+        uint256 rest = assets - fromEth;
+        if (rest > 0) IERC20(asset()).safeTransferFrom(msg.sender, address(this), rest);
+
+        _mint(receiver, shares);
+        emit Deposit(msg.sender, receiver, assets, shares);
+        _afterDeposit(assets);
     }
 
     function _withdraw(address caller, address receiver, address owner, uint256 assets, uint256 shares)

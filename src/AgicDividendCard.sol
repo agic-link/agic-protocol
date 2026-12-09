@@ -12,12 +12,19 @@ import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 
+import {Multicall} from "./base/Multicall.sol";
+
+interface IWETHDeposit {
+    function deposit() external payable;
+}
+
 /// @title AgicDividendCard
 /// @notice Agic Interest Card（AIC）：ERC-721，按卡权重实时瓜分多个金库不断注入的分红。
-/// @dev 分红随上游收益持续进来，所以这里不做任何「周期 / 释放进度」，
+/// @dev 分红随上游收益持续进来，所以这里不做任何「周期 / 释放进度」；
 ///      注入即按权重入账，持卡人任何时候都能把已累计的部分领走。
 ///      权重 1x / 3x / 5x，三档共 40 份。
-contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard {
+///      集成 `Multicall`，且 `mint` 直接收 ETH（支付代币是 WETH 时），一笔交易成单。
+contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard, Multicall {
     using SafeERC20 for IERC20;
 
     uint256 private constant ACC_PRECISION = 1e18;
@@ -58,6 +65,7 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
     error NoRewards();
     error NotCardOwner();
     error InvalidShare();
+    error NotWethPayment();
     error UnsupportedToken();
     error TokenAlreadyAdded();
     error TooManyTokens();
@@ -106,13 +114,14 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
 
     /* ------------------------------- 铸造 ------------------------------- */
 
-    function mint(uint8 tierId) external nonReentrant returns (uint256 tokenId) {
+    function mint(uint8 tierId) external payable nonReentrant budgeted returns (uint256 tokenId) {
         if (tierId >= _tiers.length) revert TierNotSet();
         Tier storage tier = _tiers[tierId];
         if (tier.minted >= tier.maxSupply) revert SoldOut();
 
         tier.minted += 1;
-        paymentToken.safeTransferFrom(msg.sender, treasury, tier.price);
+        // 支付代币是 WETH 时可以直接给 ETH：msg.value 先 wrap，差额再从钱包拉
+        _collectPayment(tier.price);
 
         tokenId = _nextTokenId++;
         _safeMint(msg.sender, tokenId);
@@ -138,6 +147,21 @@ contract AgicDividendCard is ERC721, ERC721Enumerable, Ownable, ReentrancyGuard 
         }
 
         emit CardMinted(msg.sender, tokenId, tierId, tier.price);
+    }
+
+    /// @dev 收付款：优先用本次交易携带的 ETH（wrap 成支付代币），差额再从钱包拉。
+    ///      ETH 与 WETH 可以混用，所以「一笔交易买卡」不需要先单独 wrap + approve。
+    function _collectPayment(uint256 price) private {
+        uint256 fromEth = _takeEth(price);
+        if (fromEth > 0) {
+            try IWETHDeposit(address(paymentToken)).deposit{value: fromEth}() {}
+            catch {
+                revert NotWethPayment();
+            }
+            paymentToken.safeTransfer(treasury, fromEth);
+        }
+        uint256 rest = price - fromEth;
+        if (rest > 0) paymentToken.safeTransferFrom(msg.sender, treasury, rest);
     }
 
     /* ------------------------------- 分红 ------------------------------- */
