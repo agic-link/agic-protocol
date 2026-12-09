@@ -152,14 +152,18 @@ contract Deploy is Script {
         wethVault.setTreasury(address(router));
         usdcVault.setTreasury(address(router));
 
+        // 分配策略：vault 里只存它的地址，换配比逻辑 = 换这个地址
+        // ⚠️ 必须在 broadcast 内创建/调用，否则 msg.sender 是脚本合约，admin 权限不过
+        {
+            TargetWeightStrategy strategy = new TargetWeightStrategy{salt: _salt(ns, "allocation-strategy")}(admin);
+            wethVault.setStrategy(address(strategy));
+            usdcVault.setStrategy(address(strategy));
+            vm.serializeAddress("agic", "strategy", address(strategy));
+            console2.log("Allocation strategy:", address(strategy));
+        }
+
         // 生产环境应把 admin 转给 timelock，这里只做演示，保持部署者
         vm.stopBroadcast();
-
-        // 分配策略：vault 里只存它的地址，换配比逻辑 = 换这个地址
-        TargetWeightStrategy strategy = new TargetWeightStrategy{salt: _salt(ns, "allocation-strategy")}(admin);
-        wethVault.setStrategy(address(strategy));
-        usdcVault.setStrategy(address(strategy));
-        console2.log("Allocation strategy:", address(strategy));
 
         console2.log("PoolRegistry:", address(registry));
         console2.log("WETH vault:", address(wethVault));
@@ -177,7 +181,6 @@ contract Deploy is Script {
         vm.serializeAddress("agic", "wethVault", address(wethVault));
         vm.serializeAddress("agic", "usdcVault", address(usdcVault));
         vm.serializeAddress("agic", "dividendCard", address(card));
-        vm.serializeAddress("agic", "strategy", address(strategy));
         string memory json = vm.serializeAddress("agic", "feeRouter", address(router));
 
         vm.createDir("./deployments", true);
