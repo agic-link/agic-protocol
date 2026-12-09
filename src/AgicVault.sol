@@ -19,6 +19,11 @@ interface IWETHDeposit {
     function deposit() external payable;
 }
 
+/// @dev 收费路由只需要一个入口：把一笔费用当场拆成卡池与协议
+interface IFeeRouter {
+    function split(address asset, uint256 amount) external;
+}
+
 /// @title AgicVault
 /// @notice 单资产收益聚合 vault（ERC-4626）。份额不 rebasing，收益体现在份额价格上。
 /// @dev 资金流：**存款当场按策略给的目标占比铺进各池子**（不再留 idle 等 keeper），
@@ -105,6 +110,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard, Multicall {
     event Poked(address indexed from, address indexed to, uint256 amount);
     event PokeParamsSet(uint64 interval, uint16 stepBps, uint16 gainBps, uint16 shareBps);
     event Harvested(uint256 yield, uint256 feeAssets, uint256 feeShares);
+    event Synced(uint256 grossAssets, uint256 feeAssets);
     event TreasurySet(address indexed treasury);
     event PerformanceFeeSet(uint16 bps);
     event MaxNavDropSet(uint16 bps);
@@ -193,6 +199,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard, Multicall {
     /* ------------------------------------------------------------------ */
 
     function _deposit(address caller, address receiver, uint256 assets, uint256 shares) internal override nonReentrant {
+        _sync(0); // 用户操作时顺手把上一段收益结清（不依赖任何后台进程）
         super._deposit(caller, receiver, assets, shares);
         _afterDeposit(assets);
     }
@@ -216,6 +223,8 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard, Multicall {
     {
         if (assets == 0) revert ZeroAssets();
         if (receiver == address(0)) revert ZeroAddress();
+
+        _sync(0); // 同上：先把收益结清，再按当前净值算份额
 
         uint256 cap = maxDeposit(receiver);
         if (assets > cap) revert CapExceeded(address(this), cap);
@@ -246,6 +255,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard, Multicall {
         override
         nonReentrant
     {
+        _sync(assets); // 赎回前先结清收益；给用户赎回留的现金不会被挪去付费
         _ensureLiquidity(assets);
         super._withdraw(caller, receiver, owner, assets, shares);
 
@@ -521,7 +531,7 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard, Multicall {
     /*                               收益费                                */
     /* ------------------------------------------------------------------ */
 
-    /// @notice 结算自上次 harvest 以来的收益，并把绩效费铸成份额给 treasury
+    /// @notice 结算自上次结算以来的收益，并把绩效费铸成份额给 treasury
     /// @dev 任何人可调：结果只由链上状态决定，提前结算不会改变累计费用
     function harvest() external nonReentrant returns (uint256 feeShares) {
         if (tradingHalted) revert TradingHalted();
@@ -543,9 +553,73 @@ contract AgicVault is ERC4626, AccessControl, ReentrancyGuard, Multicall {
         emit Harvested(yield, feeAssets, feeShares);
     }
 
-    /* ------------------------------------------------------------------ */
-    /*                            收益源管理                               */
-    /* ------------------------------------------------------------------ */
+    /// @notice 同步结算（**唯一需要调用的结算入口**）
+    ///
+    /// 与 `harvest` 的区别：绩效费用**现金**付给收费路由，由它当场按比例分给
+    /// 卡池和 treasury，所以调用完这一笔，「哪些是给卡的、哪些是给协议的」就已经
+    /// 落账了，不需要再有人去赎回份额。
+    ///
+    /// 谁都能调；用户存取款时也会自动调用，所以**不需要任何后台进程**。
+    /// 现金不够（钱都在收益源里）时本次跳过，不阻塞用户操作，下次再结。
+    function sync() external nonReentrant returns (uint256 feeAssets) {
+        return _sync(0);
+    }
+
+    /// @dev 内部版本，供用户操作复用；只结算、不 revert（结算失败不能拖垮存取款）
+    /// @param reserve 本次操作还要留住的闲置现金（赎回额），结算不能占用它
+    function _sync(uint256 reserve) internal returns (uint256 feeAssets) {
+        if (tradingHalted) return 0;
+
+        uint256 gross = totalAssets();
+        uint256 accounted = accountedAssets;
+        if (gross <= accounted) {
+            // 记账基数不应高于实际资产（否则「负收益」会把以后的收益永久吞掉）。自愈一次。
+            if (gross < accounted) accountedAssets = gross;
+            return 0;
+        }
+
+        feeAssets = ((gross - accounted) * performanceFeeBps) / 10_000;
+        if (feeAssets == 0) {
+            accountedAssets = gross;
+            return 0;
+        }
+
+        // 钱基本都在收益源里，需要多少现金就取多少回来；取不够（上游暂停等）就本次不结
+        uint256 need = feeAssets + reserve;
+        uint256 idle = IERC20(asset()).balanceOf(address(this));
+        if (idle < need) {
+            _pullUpTo(need - idle);
+            idle = IERC20(asset()).balanceOf(address(this));
+            if (idle < need) return 0;
+            // 取回现金后资产可能有一点点变化，按最新值对齐记账基数
+            gross = totalAssets();
+        }
+
+        // 费用是从金库里付出的，记账基数按扣费后的实际资产对齐
+        accountedAssets = gross - feeAssets;
+        IERC20(asset()).safeTransfer(treasury, feeAssets);
+        // treasury 就是收费路由：让它当场把这一笔拆成「卡池 + 协议」
+        if (treasury.code.length > 0) {
+            try IFeeRouter(treasury).split(asset(), feeAssets) {} catch {}
+        }
+        emit Synced(gross, feeAssets);
+    }
+
+    /// @dev 尽力从收益源取回 `needed` 现金；取不满也不 revert（结算可以让步，用户操作不能让）
+    function _pullUpTo(uint256 needed) private {
+        uint256 len = _sources.length;
+        for (uint256 i; i < len && needed > 0; ++i) {
+            address source = _sources[i];
+            uint256 available = IYieldSource(source).maxWithdraw();
+            if (available == 0) continue;
+            uint256 amount = available < needed ? available : needed;
+            try IYieldSource(source).withdraw(amount, address(this)) returns (uint256 received) {
+                needed = received >= needed ? 0 : needed - received;
+            } catch {
+                continue;
+            }
+        }
+    }
 
     function addSource(address source) external onlyRole(DEFAULT_ADMIN_ROLE) {
         if (source == address(0)) revert ZeroAddress();

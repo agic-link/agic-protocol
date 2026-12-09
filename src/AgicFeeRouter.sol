@@ -41,6 +41,7 @@ contract AgicFeeRouter is Ownable, ReentrancyGuard {
     event VenueToggled(uint256 indexed index, bool enabled);
     event Distributed(uint256 indexed index, address indexed asset, uint256 total, uint256 toCards, uint256 toTreasury);
     event VenueSkipped(uint256 indexed index);
+    event Split(address indexed asset, uint256 total, uint256 toCards, uint256 toTreasury);
     event TreasurySet(address indexed treasury);
 
     /// @dev owner_ 显式传入，理由同 AgicDividendCard：CREATE2 部署时 msg.sender 是工厂合约。
@@ -80,6 +81,38 @@ contract AgicFeeRouter is Ownable, ReentrancyGuard {
         if (treasury_ == address(0)) revert ZeroAddress();
         treasury = treasury_;
         emit TreasurySet(treasury_);
+    }
+
+    /// @notice 把**已经到账本合约**的一笔绩效费，当场拆成「卡池 + 协议」
+    ///
+    /// 这是金库 `sync()` 的配套入口：绩效费以现金转过来，这里立刻按该资产的
+    /// cardShareBps 分账，不需要任何人再去赎回份额，也不需要后台进程。
+    /// 资金本来就是给卡池/协议的，所以不限制调用者。
+    function split(address asset, uint256 amount) external nonReentrant {
+        if (amount == 0) return;
+
+        uint256 len = _venues.length;
+        uint16 share = MAX_CARD_SHARE_BPS; // 找不到对应 venue 时全给协议
+        bool matched;
+        for (uint256 i; i < len; ++i) {
+            if (!_venues[i].enabled) continue;
+            if (_venues[i].vault.asset() != asset) continue;
+            share = _venues[i].cardShareBps;
+            matched = true;
+            break;
+        }
+
+        uint256 toCards = matched && cards.isRewardToken(asset) ? (amount * share) / MAX_CARD_SHARE_BPS : 0;
+        uint256 toTreasury = amount - toCards;
+
+        if (toCards > 0) {
+            IERC20(asset).forceApprove(address(cards), toCards);
+            cards.fundDividends(asset, toCards);
+            IERC20(asset).forceApprove(address(cards), 0);
+        }
+        if (toTreasury > 0) IERC20(asset).safeTransfer(treasury, toTreasury);
+
+        emit Split(asset, amount, toCards, toTreasury);
     }
 
     /* ------------------------------- 分账 ------------------------------- */
